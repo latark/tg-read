@@ -1,0 +1,329 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["telethon==1.46.0"]
+# ///
+"""Тесты Linux-части tg-read без сети, root и systemd: tg_readd_linux.py, install/install_linux.py, значок app/linux.
+
+    uv run --locked --script tests/test_tg_linux.py
+
+Идут и на Mac, и на Linux. Печатает OK/FAIL по каждой проверке, код выхода 1 при любом FAIL.
+"""
+
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import re
+import signal
+import socket
+import sys
+import tempfile
+import tomllib
+from pathlib import Path
+from types import SimpleNamespace
+
+ROOT = Path(__file__).resolve().parent.parent
+fails = 0
+
+
+def check(name, ok):
+    global fails
+    print(("OK   " if ok else "FAIL ") + name)
+    fails += not ok
+
+
+def load(name, file):
+    spec = importlib.util.spec_from_file_location(name, ROOT / file)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@contextlib.contextmanager
+def patched(obj, **new):
+    old = {k: getattr(obj, k) for k in new}
+    for k, v in new.items():
+        setattr(obj, k, v)
+    try:
+        yield
+    finally:
+        for k, v in old.items():
+            setattr(obj, k, v)
+
+
+def refused(action):
+    try:
+        action()
+    except SystemExit as e:
+        return str(e.code)
+    return ""
+
+
+tmp = tempfile.mkdtemp(prefix="tgl")
+lin = load("tg_readd_linux", "tg_readd_linux.py")
+d, tray, inst = lin.d, load("tray", "app/linux/tg_read_tray.py"), load("inst", "install/install_linux.py")
+me = SimpleNamespace(pw_uid=1000, pw_gid=1000, pw_dir=tmp)
+
+# --- Ключ ---
+key = os.path.join(tmp, "session")
+with patched(lin, KEY_FILE=key), patched(os, geteuid=lambda: 0):
+    check("ключ: файла нет — входа не было", lin.kc_read() is None and not lin.kc_exists())
+    lin.kc_write("v2:1:abc")
+    check("ключ: записан и читается, права 600, временных файлов нет",
+          lin.kc_read() == "v2:1:abc" and os.stat(key).st_mode & 0o777 == 0o600 and [f for f in os.listdir(tmp) if f != "session"] == [])
+    check("ключ: слишком длинный не записывается, прежний цел", bool(refused(lambda: lin.kc_write("x" * (d.KEY_LIMIT + 1)))) and lin.kc_exists())
+    lin.kc_delete("другая запись")
+    kept = lin.kc_exists()
+    lin.kc_delete()
+    check("ключ: удаление оставляет пустой файл; чужое имя записи ничего не удаляет", kept and not lin.kc_exists() and os.path.exists(key))
+with patched(lin, KEY_FILE=key), patched(os, geteuid=lambda: 1000):
+    check("ключ: без root — ни чтения, ни записи", "sudo" in refused(lin.kc_read) and "sudo" in refused(lambda: lin.kc_write("x")))
+check("ключ: служба берёт функции Linux, а не Связки", d.kc_read is lin.kc_read and d.kc_replace is lin.kc_write and d.SYSTEM == "Linux")
+
+# --- Кто подключается ---
+with patched(lin, owner=lambda: me):
+    check("сокет: пускает владельца и root, чужого и неизвестного — нет",
+          lin.peer_ok(1000) and lin.peer_ok(0) and not lin.peer_ok(1001) and not lin.peer_ok(None))
+
+# --- Запуск ---
+check("serve: без systemd отказ", "systemd" in refused(lambda: lin.serve_main(SimpleNamespace())))
+
+
+def serve(text, original=None):
+    """serve_main с сокетом в дескрипторе 3, как от systemd; возвращает (итог, причина остановки, закрыт ли ждущий клиент)."""
+    path, creds, saved, notes = os.path.join(tmp, "s"), os.path.join(tmp, "creds"), os.dup(3) if fd_open(3) else None, []
+    os.makedirs(creds, exist_ok=True)
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(creds + "/session")
+    if text is not None:
+        Path(creds, "session").write_text(text)
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(path)
+    listener = socket.socket(socket.AF_UNIX)
+    listener.bind(path)
+    listener.listen()
+    client = socket.socket(socket.AF_UNIX)
+    client.connect(path)
+    client.settimeout(2)
+    moved = listener.detach()
+    os.dup2(moved, 3)
+    if moved != 3:
+        os.close(moved)
+    os.environ.update(LISTEN_PID=str(os.getpid()), LISTEN_FDS="1", CREDENTIALS_DIRECTORY=creds)
+    try:
+        with patched(d, record_stop=notes.append, mark_logged_out=lambda v: notes.append(v)), \
+                patched(lin, _original={**lin._original, "serve_main": original or (lambda args: os.read(args.key_fd, 99).decode())}), \
+                contextlib.redirect_stderr(io.StringIO()):
+            result = lin.serve_main(SimpleNamespace())
+        return result, notes, client.recv(1) == b""
+    finally:
+        client.close()
+        os.close(3)
+        if saved is not None:
+            os.dup2(saved, 3)
+            os.close(saved)
+        for k in ("LISTEN_PID", "LISTEN_FDS", "CREDENTIALS_DIRECTORY"):
+            del os.environ[k]
+
+
+def fd_open(fd):
+    try:
+        os.fstat(fd)
+        return True
+    except OSError:
+        return False
+
+
+got = serve("")
+check("serve: входа не было — выход 0, причина и отметка записаны, ждущий клиент закрыт", got[0] == 0 and "setup" in got[1][0] and got[1][1] is True and got[2])
+check("serve: systemd не передал ключ — выход 1, это не «вход не выполнен»", serve(None) == (1, [], True))
+check("serve: ключ приходит дескриптором, после остановки ждущих клиентов нет", serve("KEY") == ("KEY", [], True))
+
+# --- systemctl и команды ---
+calls = []
+with patched(lin.subprocess, run=lambda a, **k: calls.append(a[1:]) or SimpleNamespace(returncode=0, stdout="", stderr="")), \
+        patched(os, geteuid=lambda: 0), patched(d, check_installed=lambda: None), contextlib.redirect_stdout(io.StringIO()):
+    lin.cmd_activate(None)
+check("activate: сначала stop, потом start — зависшая служба перезапускается", [c[0] for c in calls] == ["stop", "reset-failed", "start"])
+ran = []
+with patched(os, geteuid=lambda: 1000, execv=lambda p, a: ran.append(a)), patched(lin, _original={**lin._original, "require_terminal": lambda c: None}):
+    for cmd in ("login", "status", "kickstart"):
+        lin.require_terminal(cmd)
+check("sudo — только для команд человека, status и kickstart без него", len(ran) == 1 and ran[0][:3] == ["/usr/bin/sudo", "-k", d.INSTALL_ROOT + "/bin/tg-readd"])
+
+said = io.StringIO()
+with patched(os, geteuid=lambda: 1000), patched(d, PLIST_PATH=key), patched(lin, SOCKET=tmp + "/нет"), contextlib.redirect_stdout(said):
+    code = lin.cmd_kickstart(None)
+check("kickstart при выключенной службе: код 3 и команда для человека", code == 3 and "sudo" in said.getvalue())
+Path(tmp, d.STATE_NAME).write_text("{}")
+with patched(d, RUN_DIR=tmp), patched(os, geteuid=lambda: 1000):
+    lin.state_save({"running": False})
+check("state.json: группа пользователя читает (640), иначе значок ничего не узнает", os.stat(f"{tmp}/{d.STATE_NAME}").st_mode & 0o777 == 0o640)
+
+
+def setup(accounts, kick, login_fails=False):
+    did = []
+
+    async def login(args):
+        did.append("login")
+        if login_fails:
+            raise SystemExit("отказ")
+
+    with patched(d, kc_read_ring=lambda: accounts and SimpleNamespace(accounts=accounts[0]), cmd_kickstart=lambda a: did.append("kick") or kick, cmd_login=login,
+                 restart_after_key_change=lambda a: did.append("restart") or 0, _STOPPED_FOR_KEY=login_fails), patched(lin, input=lambda q: ""):
+        with contextlib.suppress(SystemExit):
+            did.append(lin.cmd_setup(None))
+    return did
+
+
+lin.input = input
+check("setup: входит без входа, без аккаунтов и с отозванной сессией; рабочую не трогает", [setup(*x) for x in (
+    (None, 0), ([[]], 0), ([[1]], 4), ([[1]], 0), ([[1]], 3))] == [
+    ["login", "restart", 0], ["login", "restart", 0], ["kick", "login", "restart", 0], ["kick", 0], ["kick", 3]])
+check("setup: вход не удался — остановленная служба поднята", setup([[1]], 4, True) == ["kick", "login", "restart"])
+
+# --- Установщик ---
+service, sock = ((ROOT / "install" / f"tg-readd.{x}.in").read_text(encoding="utf-8") for x in ("service", "socket"))
+need = ("User=tg-read", "LoadCredential=session:/etc/tg-read/session", "NoNewPrivileges=yes", "ProtectSystem=strict", "ProtectHome=yes",
+        "CapabilityBoundingSet=\n", "LimitCORE=0")
+check("служба: отдельный пользователь, ключ через LoadCredential, ограничения на месте", all(x in service for x in need))
+check("сокет: права 600, владелец — пользователь", "SocketMode=0600" in sock and "SocketUser=@OWNER_UID@" in sock)
+check("пути установщика и службы совпадают", inst.ROOT == d.INSTALL_ROOT and inst.ETC == lin.ETC and inst.UNITS == lin.UNITS
+      and inst.DATA_DIRS == (d.RUN_DIR, d.LOG_DIR) and tray.TOOL == inst.ROOT + "/bin/tg-readd" and tray.SOCKET == lin.SOCKET)
+common = inst.load_common()
+rows = {r[0]: r for r in map(str.split, (ROOT / "install/python-standalone.txt").read_text().splitlines()) if len(r) == 3}
+check("Python для Linux: x86_64 и arm64, HTTPS GitHub и sha256", all(
+    rows[a][1].startswith("https://github.com/") and re.fullmatch(r"[0-9a-f]{64}", rows[a][2]) for a in ("x86_64-linux", "aarch64-linux")))
+check("файлы Linux под root входят в SHA256SUMS", {"tg_readd_linux.py", "install/install_linux.py", "install/tg-readd.service.in",
+                                                    "install/tg-readd.socket.in"} <= set(common.PYTHON_MODULE_FILES))
+inst.write_new(tmp, "unit", b"x", 0o644)
+check("запись файла: права и содержимое", Path(tmp, "unit").read_bytes() == b"x" and os.stat(tmp + "/unit").st_mode & 0o777 == 0o644)
+with patched(inst, current_owner=lambda: 1001, check_system=lambda: None):
+    inst.c = common
+    try:
+        inst.install(me)
+        said = ""
+    except common.Stop as e:
+        said = str(e)
+check("установка поверх чужой — отказ", "другого пользователя" in said)
+
+
+def place(broken=False, installed=True):
+    """place() во временных папках: (сообщение, версия на месте, юнит на месте, права ключа, вызовы systemctl)."""
+    base = tempfile.mkdtemp(dir=tmp)
+    root, units, etc, work = (f"{base}/{x}" for x in ("opt", "units", "etc", "work"))
+    for folder in (units, etc, work, work + "/tree"):
+        os.mkdir(folder)
+    Path(work, "tree/version").write_text("new")
+    if installed:
+        os.mkdir(root)
+        Path(root, "version").write_text("old")
+        for u in inst.UNITS:
+            Path(units, u).write_text("old")
+    log = []
+
+    def systemctl(*args, check=True):
+        log.append(args[0])
+        if broken == "ctrl-c" and len(log) == 1:
+            raise KeyboardInterrupt
+        bad = broken and args[0] == "show"
+        return SimpleNamespace(stdout="Result=exit-code\nActiveState=activating\n" if bad else "Result=success\nActiveState=inactive\n")
+
+    said = ""
+    with patched(inst, ROOT=root, UNIT_DIR=units, ETC=etc, SETTLE=0, systemctl=systemctl, tool=lambda n: None), \
+            patched(common, open_trusted_dir=lambda p, create_last=False: os.open(p, os.O_RDONLY)), \
+            patched(inst.pwd, getpwnam=lambda n: SimpleNamespace(pw_uid=990)), contextlib.redirect_stdout(io.StringIO()):
+        try:
+            inst.place(work, me, dict.fromkeys(inst.UNITS, "new"))
+        except (common.Stop, KeyboardInterrupt) as e:
+            said = str(e)
+            log.append("SIGINT" if signal.getsignal(signal.SIGINT) == signal.SIG_IGN else "")
+        finally:
+            signal.signal(signal.SIGINT, signal.default_int_handler)
+    return said, Path(root, "version").read_text(), Path(units, inst.UNITS[1]).read_text(), os.stat(etc + "/session").st_mode & 0o777, log
+
+
+got = place()
+check("установщик: новая версия на месте, пустой ключ — права 600", got[:4] == ("", "new", "new", 0o600))
+got = place(broken=True)
+check("установщик: служба упала при старте — прежняя версия и юниты возвращены и запущены, отказ понятен",
+      "journalctl" in got[0] and got[1:3] == ("old", "old") and got[4][-2:] == ["start", "SIGINT"])
+got = place(broken="ctrl-c")
+check("установщик: Ctrl+C при остановке службы — прежняя версия снова запущена", got[1:3] == ("old", "old") and got[4][-2:] == ["start", "SIGINT"])
+got = place(broken=True, installed=False)
+check("установщик: первая установка с упавшей службой — отказ, а не «Готово»", "не запустилась" in got[0])
+
+work = tempfile.mkdtemp(dir=tmp)
+os.mkdir(work + "/repo.git")
+
+
+def fake_run(args, **kwargs):
+    if "archive" in args:
+        import tarfile as t
+        with t.open(work + "/src.tar", "w") as tar:
+            tar.add(ROOT / "install/python-standalone.txt", "install/python-standalone.txt")
+    elif "-o" in args:
+        Path(work, "python.tgz").write_bytes(b"not python")
+    return SimpleNamespace(stdout=b"", returncode=0)
+
+
+with patched(common, run=fake_run, fetch_github=lambda *a: None, gh_token=lambda *a: "", confirm=lambda q: True, verify_manifest=lambda *a: None), \
+        patched(inst, ROOT=tmp + "/нет"), patched(inst.platform, machine=lambda: "x86_64"), contextlib.redirect_stdout(io.StringIO()), \
+        patched(inst.subprocess, run=lambda *a, **k: SimpleNamespace(stdout="commit\n", returncode=0)):
+    try:
+        inst.build(work, me, "a" * 40, "")
+        said = ""
+    except common.Stop as e:
+        said = str(e)
+check("установщик: архив Python с другим sha256 — отказ до распаковки", "sha256 архива Python" in said and not os.path.exists(work + "/tree"))
+
+script = (ROOT / "install/get-linux.sh").read_text(encoding="utf-8")
+line = next(x[1:].strip() for x in script.splitlines() if x.startswith("#   /usr/bin/env"))
+check("строка установки в README и get-linux.sh одна", line in (ROOT / "README.md").read_text(encoding="utf-8"))
+
+# --- Значок ---
+state, unit = os.path.join(tmp, "state.json"), os.path.join(tmp, "unit")
+
+
+def probe(data, status=None, installed=True):
+    Path(state).write_text(json.dumps(data))
+    asked = []
+    with patched(tray, STATE=state, UNIT=unit if installed else unit + "-нет"):
+        return tray.probe(lambda: asked.append(1) or status), len(asked)
+
+
+run = {"running": True, "pid": os.getpid()}
+check("значок: остановленную службу не спрашивает — подключение подняло бы её", [probe(x) for x in (
+    {}, {"running": False}, {"gave_up": True}, {"logged_out": True, "gave_up": True}, {"running": True, "pid": 0}, {"auth_lost_by": {"b": {}, "a": {}}})] == [
+    (("never_started", None), 0), (("stopped", None), 0), (("gave_up", None), 0), (("logged_out", None), 0), (("stopped", None), 0),
+    (("needs_login", ["a", "b"]), 0)] and probe(run, installed=False) == (("not_installed", None), 0))
+check("значок: состояния запущенной службы", [probe(run, s)[0] for s in (
+    None, {"online": True}, {"ready_at": 5}, {}, {"online": False, "last_ok": 1, "offline_since": 7},
+    {"online": True, "accounts": [{"name": "x", "auth_lost": {}}, {"name": "y", "auth_lost": {"at": 1}}]})] == [
+    ("silent", None), ("ready", None), ("ready", None), ("connecting", None), ("offline", 7), ("needs_login", ["y"])])
+check("значок: у каждого состояния есть слова и картинка", all(
+    os.path.exists(tray.Tray.picture(tray.icon(s, w))) and tray.title(s, None) for s in tray.TITLES for w in (True, False)))
+folder = os.path.join(tmp, "activity")
+os.mkdir(folder)
+for name, data in {"1.json": {"cmd": "history", "started": 5, "pid": os.getpid(), "chat": "Чат", "by": "Codex"}, "2.json": {"cmd": "chats", "started": 1, "pid": 0},
+                   "3.json": [1], "recent.json": {"recent": [{"cmd": "search", "started": 1, "ended": 40, "ok": False}, {"cmd": 1}, {"cmd": "новая", "started": 2, "ended": 9}]}}.items():
+    Path(folder, name).write_text(json.dumps(data))
+now, recent = tray.readings(folder)
+check("значок: идёт только живое чтение, недавние — новые сверху, мусор пропущен", [r["started"] for r in now] == [5] and [r["cmd"] for r in recent] == ["новая", "search"])
+check("значок: фразы", tray.phrase(now[0], 0) == "Читает: «Чат» · Codex" and tray.phrase(recent[1], 1, 100) == "Поиск сообщений · запуск из терминала · 1 мин назад · не удалось")
+check("значок: нет папки activity — пусто", tray.readings(folder + "-нет") == ([], []))
+odd = '/home/a "b"/tg_read_mcp.py'
+toml = tomllib.loads(tray.config("Codex и ChatGPT", "/u v", odd))["mcp_servers"]["tg-read"]
+check("настройка ассистента: годные JSON и TOML, путь с кавычками цел", toml["command"] == "/u v" and toml["args"][-1] == odd
+      and json.loads(tray.config("Cursor", "/uv", odd))["mcpServers"]["tg-read"]["args"][-1] == odd
+      and json.loads(tray.config("VS Code", "/uv", odd))["servers"]["tg-read"]["type"] == "stdio")
+check("настройка ассистента: uv не читает настройки чужой папки", "--no-config" in toml["args"]
+      and toml["args"][toml["args"].index("--directory") + 1] == os.path.dirname(odd))
+have = lambda *names: (lambda n: "/usr/bin/" + n if n in names else None)  # noqa: E731
+check("терминал: подходящий из установленных, без него — подсказка", tray.terminal_command(["reset"], have("xterm", "konsole"))[:2] == ["/usr/bin/konsole", "-e"]
+      and tray.terminal_command(["reset"], have("foot"))[1] == "/bin/sh" and tray.terminal_command(["reset"], have()) is None
+      and tray.terminal_command(["login", "--qr"], have("xterm"))[-3:] == [tray.TOOL, "login", "--qr"])
+
+print("\nFAILS:", fails)
+sys.exit(1 if fails else 0)

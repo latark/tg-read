@@ -1,0 +1,13 @@
+# Сокет клиентов tg-read. Ставит install/install_linux.py; подключиться может только пользователь, для которого поставлен tg-read.
+[Unit]
+Description=tg-read: сокет клиентов
+
+[Socket]
+ListenStream=/run/tg-read/tg-readd.sock
+SocketUser=@OWNER_UID@
+SocketMode=0600
+DirectoryMode=0755
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

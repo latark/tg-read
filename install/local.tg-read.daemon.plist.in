@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- LaunchAgent tg-read. Ставится в /Library/LaunchAgents (root:wheel 644) установщиком install.py; он подставляет значения вместо INSTALL_ROOT, SOCKET и LOG в рамках знака «собака».
+     Запускает хранитель ключа tg-keyguard, а тот — процесс tg_readd.py. Сокет клиентов открывает launchd (права 600):
+     хранитель убеждается, что его запустил launchd, именно по этому сокету (launch_activate_socket). -->
+<plist version="1.0"><dict>
+  <key>Label</key><string>local.tg-read.daemon</string>
+  <key>ProgramArguments</key><array><string>@INSTALL_ROOT@/libexec/tg-keyguard</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>ThrottleInterval</key><integer>30</integer>
+  <key>Sockets</key><dict>
+    <key>clients</key><dict>
+      <key>SockPathName</key><string>@SOCKET@</string>
+      <key>SockPathMode</key><integer>384</integer>
+    </dict>
+  </dict>
+  <key>StandardOutPath</key><string>@LOG@</string>
+  <key>StandardErrorPath</key><string>@LOG@</string>
+</dict></plist>

@@ -1,0 +1,45 @@
+# Служба tg-read: только чтение Telegram. Ставит install/install_linux.py. Ключ сессии передаёт systemd (LoadCredential).
+[Unit]
+Description=tg-read: чтение Telegram
+Requires=tg-readd.socket
+Wants=network-online.target
+After=tg-readd.socket network-online.target
+# Серию сбоев считает сама служба; предел systemd закрыл бы и сокет
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=@INSTALL_ROOT@/python/bin/python3 -I @INSTALL_ROOT@/lib/tg_readd_linux.py serve --guarded --key-fd 0 --listen-fd 3 --supervised
+User=tg-read
+Group=@OWNER_GID@
+LoadCredential=session:/etc/tg-read/session
+StateDirectory=tg-read
+StateDirectoryMode=0750
+LogsDirectory=tg-read
+LogsDirectoryMode=0750
+UMask=0027
+Restart=on-failure
+RestartSec=30
+LimitCORE=0
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target

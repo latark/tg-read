@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3CC294"/>
+      <stop offset="1" stop-color="#0B6557"/>
+    </linearGradient>
+    <linearGradient id="left" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#D5EEE6"/>
+    </linearGradient>
+    <linearGradient id="right" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#E3F5EF"/>
+      <stop offset="0.35" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#FFFFFF"/>
+    </linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
+  <!-- Раскрытая книга с хвостиком облачка: чат, который читают -->
+  <g transform="translate(512 512) scale(1.1) translate(-512 -522)">
+  <path d="M512 352 C452 302 356 290 276 306 Q244 312 244 344 L244 634 Q244 662 272 660 L300 658 L290 748 Q288 768 306 756 L420 664 C456 670 488 682 512 700 Z" fill="url(#left)"/>
+  <path d="M512 352 C572 302 668 290 748 306 Q780 312 780 344 L780 634 Q780 662 752 660 C664 652 568 662 512 700 Z" fill="url(#right)"/>
+  <g fill="none" stroke-width="30" stroke-linecap="round">
+    <path d="M312 404 Q384 396 446 424" stroke="#12806C"/>
+    <path d="M312 488 Q384 480 446 508" stroke="#12806C" stroke-opacity="0.45"/>
+    <path d="M312 572 Q358 566 402 578" stroke="#12806C" stroke-opacity="0.45"/>
+    <path d="M578 424 Q640 396 712 404" stroke="#12806C" stroke-opacity="0.45"/>
+    <path d="M578 508 Q640 480 712 488" stroke="#F2A33A"/>
+    <path d="M578 592 Q622 572 668 570" stroke="#12806C" stroke-opacity="0.45"/>
+  </g>
+  </g>
+</svg>
