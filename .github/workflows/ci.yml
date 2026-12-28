@@ -26,14 +26,10 @@ jobs:
       - run: ./lint.sh
 
   tests:
-    name: Тесты (${{ matrix.suite }})
+    name: Тесты
     if: ${{ !github.event.repository.private }}
-    strategy:
-      fail-fast: false
-      matrix:
-        suite: [read, readd, e2e, mcp, linux]
-    runs-on: macos-26
-    timeout-minutes: 20
+    runs-on: macos-26 # одна машина на все наборы: очередь за машинами Mac у GitHub длинная
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
@@ -43,9 +39,14 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: false
-      - run: uv run --locked --script "tests/test_tg_$SUITE.py"
-        env:
-          SUITE: ${{ matrix.suite }}
+      - run: |
+          failed=""
+          for suite in read readd e2e mcp linux; do
+            echo "::group::$suite"
+            uv run --locked --script "tests/test_tg_$suite.py" || failed="$failed $suite"
+            echo "::endgroup::"
+          done
+          [ -z "$failed" ] || { echo "Не прошли:$failed"; exit 1; }
 
   app:
     name: Приложение для Mac

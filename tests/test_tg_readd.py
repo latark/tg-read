@@ -3984,6 +3984,11 @@ for _w in (_wrap_root, _wrap_user):
     os.chmod(_w, 0o755)
 
 
+def _sp_out(cmd):
+    import subprocess as _s
+    return _s.run(cmd, capture_output=True, text=True).stdout
+
+
 def _run_wrapper(*args, wrap=_wrap_root, env=None, stderr=False):
     """Запуск как у человека — по шапке файла (#!/bin/zsh -f), а не через явную оболочку."""
     import subprocess as _s
@@ -4005,6 +4010,10 @@ _dirty = {"PATH": str(_wrap_dir) + ":/usr/bin:/bin", "HOME": "/Users/x", "TERM":
           "DYLD_INSERT_LIBRARIES": "/x/evil.dylib", "GIT_DIR": "/x", "HTTPS_PROXY": "http://127.0.0.1:1", "PYTHONPATH": "/x",
           "SUDO_ASKPASS": "/x/ask", "BASH_FUNC_test%%": "() { echo PWNED; }", "BASH_FUNC_exec%%": "() { echo PWNED; }", "IFS": "-",
           "SHELLOPTS": "xtrace", "PS4": "$(/bin/echo PWNED >&2)", "ZDOTDIR": str(_wrap_dir), "FPATH": str(_wrap_dir)}
+# Без SIP (машины GitHub) dyld не отбрасывает DYLD_* у системных программ: сама оболочка остановилась бы на чужой библиотеке
+if "status: enabled" not in _sp_out(["/usr/bin/csrutil", "status"]):
+    del _dirty["DYLD_INSERT_LIBRARIES"]
+    print("SKIP tg-readd-update: DYLD_INSERT_LIBRARIES в окружении — SIP выключен")
 (_wrap_dir / ".zshrc").write_text("echo PWNED\n", encoding="utf-8")
 (_wrap_dir / ".zshenv").write_text("echo PWNED\n", encoding="utf-8")
 for _name in ("id", "env", "sudo"):   # одноимённые программы раньше в PATH — обёртка их не видит (только абсолютные пути)
