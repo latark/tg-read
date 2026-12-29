@@ -555,6 +555,7 @@ def same_rules():
         size > 0 and re.fullmatch(r"[0-9a-f]{64}", sha) for size, sha in m["files"].values()) for m in REAL_MODELS.values()))
     build = (ROOT / "app/mac/scripts/build-app.sh").read_text(encoding="utf-8")
     check("программа с lock-файлом — в приложении для Mac", "tg_voice.py tg_voice.py.lock" in build)
+    check("подключение моделей, скилл и читатель — в приложении для Mac", "tg_connect.py skills agents)" in build)
 
 
 def main():

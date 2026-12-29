@@ -15,11 +15,19 @@ final class AppModel {
     var updateReady = false
     var starting = false
     var copied: Assistant?
+    var changing: AccessMode?
+    var accessNotice: String?
+    var models: [Model]?
+    var modelsFailed = false
+    var connecting: Model.ID?
+    var justConnected: Set<Model.ID> = []
+    var modelNotice: String?
     var launchAtLogin = SMAppService.mainApp.status == .enabled
     let uv = Assistant.findUV()
     let paths = Paths.standard
     /// Клиент и MCP-сервер лежат внутри приложения.
     let server = Bundle.main.resourceURL?.appending(path: "client/tg_read_mcp.py").path ?? ""
+    let connector = Bundle.main.resourceURL?.appending(path: "client/tg_connect.py").path ?? ""
 
     private var watchers: [DispatchSourceFileSystemObject] = []
     private var pending: Task<Void, Never>?
@@ -87,28 +95,88 @@ final class AppModel {
         if u != updateReady { updateReady = u }
     }
 
-    /// Запуск службы: единственное, что приложение делает с ней само. Ключ при этом читает она, окон не бывает.
+    /// Запуск службы. Ключ при этом читает она, окон не бывает.
     func startService() {
         guard !starting else { return }
         starting = true
         notice = nil
         let tool = paths.root.appending(path: "bin/tg-readd")
         Task {
-            let ok = await Task.detached { () -> Bool in
-                let p = Process()
-                p.executableURL = tool
-                p.arguments = ["kickstart"]
-                p.standardInput = FileHandle.nullDevice
-                p.standardOutput = FileHandle.nullDevice
-                p.standardError = FileHandle.nullDevice
-                guard (try? p.run()) != nil else { return false }
-                p.waitUntilExit()
-                return p.terminationStatus == 0
-            }.value
+            let ok = await Self.run(tool.path, ["kickstart"]).code == 0
             starting = false
             if !ok { notice = "Запустить не удалось. Причина записана в журнале." }
             await refresh()
         }
+    }
+
+    /// Программа без окна терминала: код выхода и вывод. Не запустилась — код -1.
+    private static func run(_ tool: String, _ arguments: [String]) async -> (code: Int32, out: Data, errors: String) {
+        await Task.detached {
+            let p = Process()
+            let (out, errors) = (Pipe(), Pipe())
+            p.executableURL = URL(filePath: tool)
+            p.arguments = arguments
+            p.standardInput = FileHandle.nullDevice
+            (p.standardOutput, p.standardError) = (out, errors)
+            guard (try? p.run()) != nil else { return (-1, Data(), "") }
+            let text = out.fileHandleForReading.readDataToEndOfFile()  // вывод короткий: в канал он помещается весь
+            let problem = errors.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            return (p.terminationStatus, text, String(decoding: problem, as: UTF8.self))
+        }.value
+    }
+
+    var access: AccessMode { changing ?? AccessMode(service: snapshot.status?.access) }
+
+    /// Смена режима: согласие человека — пароль администратора в системном окне, режим записывает root. Отмена ничего не меняет.
+    func setAccess(_ mode: AccessMode) {
+        guard changing == nil, let status = snapshot.status, status.canSwitchAccess, mode != access else { return }
+        changing = mode
+        accessNotice = nil
+        let tool = paths.root.appending(path: "bin/tg-readd").path
+        Task {
+            let r = await Self.run("/usr/bin/osascript", ["-e", mode.script])
+            switch AccessMode.outcome(code: r.code, errors: r.errors) {
+            case .saved:
+                if await Self.run(tool, ["apply-access"]).code != 0 { accessNotice = Words.accessNotApplied }
+            case .cancelled: break
+            case .failed: accessNotice = Words.accessFailed
+            }
+            await refresh()
+            changing = nil
+        }
+    }
+
+    /// Какие программы установлены и подключены.
+    func loadModels() async {
+        guard FileManager.default.fileExists(atPath: connector) else { return }
+        let r = await connect(["list", "--json"])
+        let found = r.code == 0 ? Model.list(r.out) : nil
+        modelsFailed = found == nil
+        if let found, found != models { models = found }
+    }
+
+    func setModel(_ id: Model.ID, connected: Bool) {
+        guard connecting == nil else { return }
+        connecting = id
+        modelNotice = nil
+        Task {
+            let r = await connect([connected ? "add" : "remove", id.rawValue])
+            if r.code != 0 {
+                let line = r.errors.split(separator: "\n").last.map(String.init) ?? ""
+                modelNotice = r.code == 1 && !line.isEmpty ? line : Words.modelFailed
+            }
+            if connected, r.code == 0 { justConnected.insert(id) } else { justConnected.remove(id) }
+            await loadModels()
+            connecting = nil
+        }
+    }
+
+    private func connect(_ arguments: [String]) async -> (code: Int32, out: Data, errors: String) {
+        // Без инструментов Apple /usr/bin/python3 — заглушка, и она открывает окно установки
+        let tools = ["/Library/Developer/CommandLineTools/usr/bin/python3", "/Applications/Xcode.app"]
+        guard tools.contains(where: FileManager.default.fileExists(atPath:)) else { return (-1, Data(), "") }
+        return await Self.run("/usr/bin/python3", ["-I", connector] + arguments)
     }
 
     /// Шаги с паролем и QR-кодом — в окне Терминала: профили лежат в папке службы, изменить их без пароля нельзя.
@@ -116,13 +184,13 @@ final class AppModel {
         notice = nil
         let file = paths.root.appending(path: "share/tg-read-\(step.rawValue).terminal")
         guard FileManager.default.fileExists(atPath: file.path) else {
-            notice = Words.missing(step.rawValue, access: snapshot.status?.access)
+            notice = Words.stepMissing
             return
         }
         NSWorkspace.shared.open(file)
     }
 
-    enum Step: String { case setup, login, reset, restart, access }
+    enum Step: String { case setup, login, reset, restart }
 
     func openLog() {
         NSWorkspace.shared.open(

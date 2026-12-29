@@ -119,7 +119,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
-from telethon import TelegramClient, errors, helpers, utils
+from telethon import TelegramClient, __version__, errors, helpers, utils
 from telethon.errors import FloodWaitError, RPCError, TakeoutInitDelayError
 from telethon.extensions import BinaryReader
 from telethon.sessions import StringSession
@@ -507,6 +507,14 @@ class UnknownAccount(Exception):
     """Процесс tg-read не знает аккаунт из --account."""
 
 
+class OtherVersion(Exception):
+    """У процесса tg-read другая версия Telethon: ответы Telegram он и клиент разбирают по-разному."""
+
+    def __init__(self):
+        super().__init__("служба tg-read другой версии: обновите её. Это делает человек в своём терминале: "
+                         "/usr/local/opt/tg-readd/bin/tg-readd-update" + ("" if LINUX else " --latest"))
+
+
 class DaemonLink:
     """Одно соединение с процессом по Unix-сокету: строка JSON — запрос, строка JSON — ответ. Запросы по очереди.
     Все запросы соединения — к одному аккаунту: к --account или к тому, который процесс назвал в ответе hello."""
@@ -517,6 +525,7 @@ class DaemonLink:
         self.seq = 0
         self.lock = asyncio.Lock()
         self.account = account
+        self.telethon = None  # версия Telethon у процесса; процесс прежней версии её не называет
 
     async def open(self):
         try:
@@ -535,6 +544,7 @@ class DaemonLink:
             raise UnknownAccount(one_line(hello["refused"], 300))
         if hello.get("proto") != PROTO:
             raise DaemonDown("версия процесса tg-read не подходит: обновите (README, «Установка, обновление, удаление — коротко», «Обновление»)")
+        self.telethon = hello.get("telethon")
         named = hello.get("account")
         self.named = isinstance(named, str) and named == self.account if self.account is not None else (
             isinstance(named, str) and bool(ACCOUNT_RE.fullmatch(named)))
@@ -576,7 +586,12 @@ class DaemonLink:
     async def call(self, request, dc=None):
         reply = await self.ask({"op": "call", "dc": dc, "req": base64.b64encode(bytes(request)).decode()})
         if "ok" in reply:
-            result = request.read_result(BinaryReader(base64.b64decode(reply["ok"])))
+            try:
+                result = request.read_result(BinaryReader(base64.b64decode(reply["ok"])))
+            except errors.TypeNotFoundError:
+                if self.telethon is None:  # процесс прежней версии; при известной одинаковой причина другая
+                    raise OtherVersion from None
+                raise
             if reply.get("partial") is True:  # журнал админов: страница короче, чем просили (admin_log)
                 result._partial = True
             return result
@@ -658,6 +673,9 @@ class RemoteClient(ReadOnlyClient):
         global _ACTIVE
         self._link = DaemonLink(account=ACCOUNT)
         info = await self._link.open()
+        if self._link.telethon not in (None, __version__):
+            await self._link.close()
+            raise OtherVersion
         _ACTIVE = self._link.account  # дальше кэш — в папке этого аккаунта
         self._sender = RemoteSender(self._link)
         # Номер DC нужен скачиванию (файл на другом DC — через _borrow_exported_sender); ключа у сессии нет
@@ -891,7 +909,7 @@ def make_client(extra_allowed=(), once=False):
     return RemoteClient(
         StringSession(), 1, "-", extra_allowed=extra_allowed,  # api_id и api_hash клиенту не нужны и не известны
         device_model="tg-read (только чтение)", system_version="macOS",
-        app_version="1.1.0", lang_code="ru", system_lang_code="ru", receive_updates=False,
+        app_version="1.2.0", lang_code="ru", system_lang_code="ru", receive_updates=False,
         flood_sleep_threshold=0 if once else FLOOD_SLEEP, request_retries=0 if once else 5,
         raise_last_call_error=True,  # после исчерпанных повторов — ошибка Telegram (код в main), а не ValueError
     )
@@ -2971,7 +2989,8 @@ async def cmd_accounts(args):
         state = ("сессию не принимает — вход заново: tg-readd login --account " + a["name"] if a.get("auth_lost")
                  else "работает" if a.get("ready") else "подключается" + (f" ({one_line(a['network'], 120)})" if a.get("network") else ""))
         mark = " — по умолчанию" if a["name"] == default else ""
-        print(f"«{a['name']}»{mark}: {one_line(a.get('account') or '—', NAME_MAX)}; {state}")
+        nick = f" (@{one_line(a['username'], NAME_MAX)})" if a.get("username") else ""
+        print(f"«{a['name']}»{mark}: {one_line(a.get('account') or '—', NAME_MAX)}{nick}; {state}")
     if len(accounts) > 1:
         print("Читать другой аккаунт: tg_read.py --account ИМЯ <команда>.")
 
@@ -7691,6 +7710,9 @@ def main():
         print(f"tg-read: {e}. Список — tg_read.py accounts; добавить аккаунт — tg-readd login --account ИМЯ "
               "(в терминале пользователя).", file=sys.stderr)
         sys.exit(2)
+    except OtherVersion as e:
+        print(f"tg-read: {e}", file=sys.stderr)
+        sys.exit(1)
     except SocketBlocked as e:
         print(f"tg-read: {e}. Процесс, скорее всего, работает — kickstart не поможет, и вывод «tg-read не запущен» "
               "неверен. Причина — ограничения этой среды (песочница) или права на сокет. Песочницу не обходите: "

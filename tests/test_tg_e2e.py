@@ -1458,11 +1458,12 @@ check("код 5: другой запуск держит блокировку д�
 # --- несколько аккаунтов: --account выбирает аккаунт процесса, кэш у каждого свой ---
 for d in (DAEMON.daemon, DAEMON.work):
     d.ready_at = d.ready_at or time.time()
+DAEMON.daemon.username = "artem_example"
 WORK.seen.clear()
 SERVER.seen.clear()
 code, out, err = run("accounts")
 check("accounts: оба аккаунта, «main» — по умолчанию, к Telegram не обращались",
-      code == 0 and "«main» — по умолчанию: Артём; работает" in out and "«work»: Работа; работает" in out
+      code == 0 and "«main» — по умолчанию: Артём (@artem_example); работает" in out and "«work»: Работа; работает" in out
       and "--account" in out and not SERVER.seen and not WORK.seen)
 code, out, err = run("status")
 check("без --account — аккаунт по умолчанию «main»", code == 0 and "«main»" in out and "Артём" in out and not WORK.seen)
@@ -1470,6 +1471,12 @@ SERVER.seen.clear()
 code, out, err = run("--account", "work", "status")
 check("--account work перед командой — запросы ушли аккаунту work, не main",
       code == 0 and "«work»" in out and "Работа" in out and WORK.seen and not SERVER.seen)
+DAEMON.daemon.username = ""
+_ver, tgd.__version__ = tgd.__version__, "0.0.1"
+code, out, err = run("chats")
+tgd.__version__ = _ver
+check("служба с другой версией Telethon: сказано обновить её, до Telegram дело не дошло", code == 1 and "служба tg-read другой версии: обновите её" in err
+      and "tg-readd-update" in err and "Traceback" not in err)
 code, out, err = run("status", "--account", "work")
 check("--account work после команды — так же", code == 0 and "«work»" in out and "Работа" in out)
 code, out, err = run("--account", "work", "chats")

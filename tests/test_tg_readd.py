@@ -809,6 +809,33 @@ def hello_then_close(reader, writer):
     return run()
 
 
+async def unknown_reply(telethon):
+    """Ошибка клиента на ответ с незнакомым типом; telethon — версия, которую назвала служба (None — прежняя служба)."""
+    async def serve(reader, writer):
+        while line := await reader.readline():
+            m = json.loads(line)
+            reply = ({"proto": tgd.PROTO, "dc": 2, "ip": "1.1.1.1", "port": 443, **({"telethon": telethon} if telethon else {})}
+                     if m["op"] == "hello" else {"ok": base64.b64encode(b"\x01\x02\x03\x04" * 4).decode()})
+            writer.write(json.dumps({"id": m["id"], **reply}).encode() + b"\n")
+            await writer.drain()
+    async with paired(serve):
+        client = tg.make_client()
+        try:
+            await client.connect()
+            await client(functions.updates.GetStateRequest())
+        except Exception as e:
+            return type(e).__name__, str(e)
+        finally:
+            await client.disconnect()
+    return "", ""
+
+
+_old, _same, _new = (asyncio.run(unknown_reply(v)) for v in (None, tg.__version__, "9.9"))
+check("разные версии Telethon: прежняя служба и служба другой версии — «обновите её», а не TypeNotFoundError; версия та же — ошибка как есть",
+      _old[0] == _new[0] == "OtherVersion" and "служба tg-read другой версии: обновите её" in _old[1] and "tg-readd-update" in _old[1]
+      and _same[0] == "TypeNotFoundError")
+
+
 async def daemondown_batch():
     catch = AsyncioCatch()
     logging.getLogger("asyncio").addHandler(catch)
@@ -2037,6 +2064,19 @@ hub_l = tgd.Hub({"main": d}, run_dir=RUN)
 check("accounts: аккаунт без связи — не ready (клиент не пишет «работает»)", hub_l.brief(d)["ready"] is False)
 check("status процесса с аккаунтами: online и offline_since", hub_l.status()["online"] is False
       and hub_l.status()["accounts"][0]["offline_since"] and hub_l.status()["offline_since"])
+d.username = "anna_example"
+_hub2 = tgd.Hub({"main": d, "work": tgd.Daemon(LiveBackend([]), run_dir=RUN, idle_hours=0, name="work")}, run_dir=RUN)
+_st2 = _hub2.status()
+check("status: ник и признак «по умолчанию» у каждого аккаунта, версия Telethon; телефона, api_id и ключа нет",
+      [(a["username"], a["default"]) for a in _st2["accounts"]] == [("anna_example", True), ("", False)]
+      and _st2["telethon"] == tgd.__version__ and _hub2.brief(d)["username"] == "anna_example"
+      and not re.search(r"phone|api_id|api_hash|auth_key", json.dumps(_st2)))
+d.username = ""
+_two = [SimpleNamespace(username="first", active=False), SimpleNamespace(username="second", active=True)]
+check("ник владельца: основной, иначе первый действующий; чужие знаки вырезаны; нет ника — пусто",
+      [tgd.own_username(SimpleNamespace(**k)) for k in ({"username": "anna"}, {"username": None, "usernames": _two},
+                                                         {"username": "a\u202e<b>\n"}, {})] == ["anna", "second", "ab", ""]
+      and tgd.own_username(None) == "")
 r = asyncio.run(d.call(call_msg(history_request())))
 b.sent.clear()
 check("до конца короткой паузы запрос ждёт и проходит после переподключения" if "ok" in r else "короткая пауза: ответ — обрыв",
@@ -4906,6 +4946,111 @@ check("get.sh: под root — только install.py, взятый с GitHub �
       and _get.splitlines()[3].removeprefix("#   ") in (ROOT / "README.md").read_text(encoding="utf-8")
       and _get.rstrip().endswith('main "$@"') and _sp.run(["/bin/bash", "-n", str(ROOT / "install" / "get.sh")]).returncode == 0
       and _sp.run(["/bin/bash", str(ROOT / "install" / "get.sh")], capture_output=True, stdin=_sp.DEVNULL).returncode != 0)
+
+
+def _app(folder, bundle):
+    os.makedirs(f"{folder}/TG-Read.app/Contents")
+    with open(f"{folder}/TG-Read.app/Contents/Info.plist", "wb") as f:
+        plistlib.dump({"CFBundleIdentifier": bundle}, f)
+
+
+def _where(common, own):
+    """Папка из app_dir get.sh; пусто — отказ. None — программы там нет, "" — в общую папку нельзя писать."""
+    d = tempfile.mkdtemp(dir=WORK_TMP)
+    for name, bundle in (("common", common), ("own", own)):
+        os.makedirs(f"{d}/{name}")
+        if bundle:
+            _app(f"{d}/{name}", bundle)
+    if common == "":
+        os.chmod(f"{d}/common", 0o500)
+    out = _get_sh('app_dir "$1" "$2"', f"{d}/common", f"{d}/own")[1]
+    os.chmod(f"{d}/common", 0o700)
+    return os.path.basename(out)
+
+
+def _bash(source, start, end, call, *argv):
+    """(код, вывод) функций из середины скрипта: сам скрипт не запускается."""
+    r = _sp.run(["/bin/bash", "-c", "set -euo pipefail\n" + source[source.index(start):source.index(end)] + "\n" + call, "-", *argv],
+                capture_output=True, text=True)
+    return r.returncode, r.stdout.strip()
+
+
+def _get_sh(call, *argv):
+    return _bash(_get, "ours() {", "main() {", call, *argv)
+
+
+def _move(own=None, link=None, new=True):
+    """Перенос в общую папку: (код, что стало на прежнем месте, цела ли новая копия, что вернёт app_dir потом — и когда в общую нельзя писать)."""
+    d = tempfile.mkdtemp(dir=WORK_TMP)
+    common, mine, work = f"{d}/common", f"{d}/own", f"{d}/work"
+    for p in (common, mine, work):
+        os.mkdir(p)
+    if new:
+        _app(common, _id)
+    if own:
+        _app(mine, own)
+    if link:
+        os.symlink(link.format(d=d), f"{mine}/TG-Read.app")
+    code = max(_get_sh('keep_path "$1" "$2" "$3"', f"{mine}/TG-Read.app", f"{common}/TG-Read.app", work)[0] for _ in range(2))  # и повтор
+    old = f"{mine}/TG-Read.app"
+    left = os.readlink(old).replace(d, "") if os.path.islink(old) else "папка" if os.path.isdir(old) else None
+    then = os.path.basename(_get_sh('app_dir "$1" "$2"', common, mine)[1])
+    os.chmod(common, 0o500)
+    closed = os.path.basename(_get_sh('app_dir "$1" "$2"', common, mine)[1])
+    os.chmod(common, 0o700)
+    return code, left, os.path.isfile(f"{common}/TG-Read.app/Contents/Info.plist"), then, closed
+
+
+def _place(before, broken=False):
+    """place() из build-app.sh: (код, что стоит, цела ли общая копия, остались ли временные папки). broken — последнее переименование не удалось."""
+    d = tempfile.mkdtemp(dir=WORK_TMP)
+    _app(f"{d}/new", "new")
+    _app(f"{d}/common", "common")
+    os.mkdir(f"{d}/own")
+    if before == "link":
+        os.symlink(f"{d}/common/TG-Read.app", f"{d}/own/TG-Read.app")
+    elif before:
+        _app(f"{d}/own", before)
+    fail = 'mv() { case $1 in */new.app) return 1;; esac; /bin/mv "$@"; }\n' if broken else ""
+    code = _bash(_build, "place() {", "# Command Line Tools", fail + 'place "$1" "$2"', f"{d}/new/TG-Read.app", f"{d}/own")[0]
+
+    def bundle(app):
+        try:
+            with open(f"{app}/Contents/Info.plist", "rb") as f:
+                return plistlib.load(f)["CFBundleIdentifier"]
+        except FileNotFoundError:
+            return None
+    app = f"{d}/own/TG-Read.app"
+    return (code, "link" if os.path.islink(app) else bundle(app), bundle(f"{d}/common/TG-Read.app") == "common",
+            [n for n in os.listdir(f"{d}/own") if n != "TG-Read.app"])
+
+
+_id = "local.tg-read.bar"
+if sys.platform == "darwin":
+    check("get.sh: приложение — в «Программы», нельзя или там чужое TG-Read — в папку пользователя, чужое и там — отказ",
+          [_where(None, None), _where(_id, _id), _where("", None), _where("com.other", _id), _where("com.other", "com.other")]
+          == ["common", "common", "own", "own", ""])
+    _common = "/common/TG-Read.app"
+    check("get.sh: на месте прежней копии — ссылка на общую, повтор ничего не меняет, а без записи в общую папку место снова наше",
+          _move(own=_id) == (0, _common, True, "common", "own"))
+    check("get.sh: прежней копии не было — ссылки нет; наша ссылка остаётся, даже если общей копии уже нет",
+          _move() == (0, None, True, "common", "own") and _move(link="{d}" + _common) == (0, _common, True, "common", "own")
+          and _move(link="{d}" + _common, new=False) == (0, _common, False, "common", "own"))
+    check("get.sh: чужие ссылка и программа на прежнем месте не тронуты, в запасную папку поверх них не ставим",
+          _move(link="{d}/work") == (0, "/work", True, "common", "") and _move(link="/нет") == (0, "/нет", True, "common", "")
+          and _move(own="com.other") == (0, "папка", True, "common", ""))
+    _same = tempfile.mkdtemp(dir=WORK_TMP)
+    _app(f"{_same}/common", _id)
+    os.symlink(f"{_same}/common", f"{_same}/own")
+    check("get.sh: ~/Applications — ссылка на общую папку: новое приложение не принято за прежнюю копию",
+          _get_sh('keep_path "$1" "$2" "$3"', f"{_same}/own/TG-Read.app", f"{_same}/common/TG-Read.app", _same)[0] == 0
+          and not os.path.islink(f"{_same}/common/TG-Read.app") and os.path.isdir(f"{_same}/common/TG-Read.app/Contents"))
+check("get.sh: ссылка появляется только после удачной сборки", _get.index("build-app.sh\" \"$apps\"") < _get.index('keep_path "$old/TG-Read.app"'))
+_build = (ROOT / "app/mac/scripts/build-app.sh").read_text(encoding="utf-8")
+check("build-app.sh: новое приложение встаёт на место прежнего или ссылки, копия за ссылкой цела",
+      [_place(b) for b in (None, "old", "link")] == [(0, "new", True, [])] * 3)
+check("build-app.sh: сбой замены — прежнее (или ссылка) возвращается, код не 0",
+      [_place(b, broken=True) for b in (None, "old", "link")] == [(1, b, True, []) for b in (None, "old", "link")])
 # --- срез 2: уведомление о новой версии, окно обновления, Touch ID для sudo ------------------------------------------------------
 
 _profs = {n: plistlib.loads(d) for n, d in inst_mod.terminal_profiles("/R").items()}
@@ -6915,6 +7060,61 @@ def ask_access(answer, euid=501, code=0):
 check("access: без «y» — ничего; с «y» — корневая команда через sudo и перезапуск; sudo отказал — код 1 без перезапуска",
       ask_access("") == 1 and calls == [] and ask_access("y") == 0 and calls[0][:2] == ["/usr/bin/sudo", "-k"]
       and calls[0][2].startswith(tgd.INSTALL_ROOT) and calls[1:] == ["restart"] and ask_access("y", code=1) == 1 and "restart" not in calls)
+def root_access(*argv, euid=0):
+    """main() без терминала и без SUDO_*, как из системного окна с паролем: что записано в файл режима."""
+    old = tgd.check_installed, os.geteuid, sys.argv, sys.stdin, os.environ.copy()
+    tgd.check_installed, os.geteuid, sys.argv, sys.stdin = lambda: None, lambda: euid, ["tg-readd", *argv], open(os.devnull)
+    restart, tgd.restart_for_access = tgd.restart_for_access, lambda args: 0
+    os.environ.clear()
+    out = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = exit_code(tgd.main)
+    finally:
+        sys.stdin.close()
+        tgd.check_installed, os.geteuid, sys.argv, sys.stdin = old[:4]
+        tgd.restart_for_access = restart
+        os.environ.update(old[4])
+    return code, ac.read_mode(apath)[0]
+
+
+ac.write_mode(apath, "read")
+check("access --confirmed без терминала: root записывает режим, не root — отказ; root без --confirmed — отказ",
+      [root_access("access", "write", "--confirmed", euid=501)[1], root_access("access", "write")[1],
+       root_access("access", "write", "--confirmed")] == ["read", "read", (0, "write")])
+ac.write_mode(apath, "read")
+tgd.ACCESS_AS_ROOT = True
+try:
+    check("access --confirmed без терминала на Linux: root тоже получает отказ", root_access("access", "write", "--confirmed")[1] == "read")
+finally:
+    tgd.ACCESS_AS_ROOT = False
+ac.write_mode(apath, "write")
+_bare = _sp.run(["/usr/bin/env", "-i", "PATH=/usr/bin:/bin", sys.executable, "-I", str(ROOT / "tg_readd.py"), "access", "write", "--confirmed"],
+                capture_output=True, stdin=_sp.DEVNULL, start_new_session=True)
+check("tg-readd запускается с пустым окружением, как из окна с паролем: разбирает команду и пишет по-русски",
+      _bare.returncode == 1 and "только из терминала человека" in _bare.stderr.decode() and b"Traceback" not in _bare.stderr)
+
+
+def apply(state, view, alive=True):
+    """(код, перезапущен ли, спрашивали ли сокет) у apply-access."""
+    seen = []
+    old = tgd.state_load, tgd.pid_alive, tgd.process_view, tgd.restart_for_access
+    tgd.state_load, tgd.pid_alive = lambda: state, lambda pid: alive
+    tgd.process_view = lambda: seen.append("сокет") or (view, None)
+    tgd.restart_for_access = lambda args: seen.append("перезапуск") or 0
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            return tgd.cmd_apply_access(argparse.Namespace()), "перезапуск" in seen, "сокет" in seen
+    finally:
+        tgd.state_load, tgd.pid_alive, tgd.process_view, tgd.restart_for_access = old
+
+
+_up = {"running": True, "pid": 5}
+check("apply-access: режим тот же — ничего; другой — перезапуск; процесс прежней версии считается читающим",
+      apply(_up, {"access": "write"}) == (0, False, True) and apply(_up, {"access": "read"}) == (0, True, True) and apply(_up, {}) == (0, True, True))
+check("apply-access: остановленный процесс не поднимает (сокет не трогает); не ответил — код 1 без перезапуска",
+      apply({"running": False}, None) == (0, False, False) and apply(_up, None, alive=False) == (0, False, False)
+      and apply(_up, None) == (1, False, True) and "apply-access" not in tgd.HUMAN_ONLY)
 check("access под root: режим записан", ask_access("", euid=0) == 0 and ac.read_mode(apath)[0] == "full")
 tgd.ACCESS_FILE = saved_access
 saved_module, tgd.tg_access = tgd.tg_access, None

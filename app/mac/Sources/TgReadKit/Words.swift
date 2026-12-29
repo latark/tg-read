@@ -34,30 +34,73 @@ public enum Words {
         }
     }
 
-    /// Режим доступа: что разрешено ассистентам. Незнакомое значение служба понимает как чтение.
-    public static func access(_ mode: String?) -> (title: String, hint: String) {
+    /// Режим доступа: название вкладки и что разрешено ассистентам.
+    public static func access(_ mode: AccessMode) -> (title: String, hint: String) {
         switch mode {
-        case "write":
+        case .read: ("Чтение", "Отправить, удалить или отметить прочитанным ассистенты не могут.")
+        case .write:
             (
-                "Чтение и сообщения",
+                "Сообщения",
                 "Ассистенты могут писать от вашего имени. Первое сообщение в новый чат подтверждаете вы."
             )
-        case "full":
+        case .full:
             (
                 "Полный доступ",
                 "Ассистенты могут писать, удалять сообщения и управлять группами. Удаление и группы подтверждаете вы."
             )
-        default:
-            ("Только чтение", "Отправить, удалить или отметить прочитанным ассистенты не могут.")
         }
     }
 
-    /// Нет файла шага. Служба уже знает режимы, а файла нет — её поставил прежний установщик, и обновление нужно повторить.
-    public static func missing(_ step: String, access: String?) -> String {
-        step == "access" && access != nil
-            ? "Режимы доступа поставились не полностью. Запустите обновление службы ещё раз."
-            : "Для этого нужна новая версия службы."
+    /// Текст системного окна с паролем: какой режим включается и что это значит.
+    public static func accessPrompt(_ mode: AccessMode) -> String {
+        switch mode {
+        case .read: "TG-Read включит режим «Чтение»: ассистенты смогут только читать чаты."
+        case .write: "TG-Read включит режим «Сообщения»: ассистенты смогут писать от вашего имени."
+        case .full:
+            "TG-Read включит режим «Полный доступ»: ассистенты смогут писать от вашего имени, удалять сообщения и управлять группами."
+        }
     }
+
+    public static let accessChanging = "Текущее чтение прервётся."
+    public static let accessOld = "Чтобы менять доступ здесь, обновите службу."
+    public static let accessFailed = "Доступ не изменился. Попробуйте ещё раз."
+    public static let accessNotApplied = "Доступ сохранён, но служба не перезапустилась."
+    public static let stepMissing = "Для этого нужна новая версия службы."
+
+    public static func accountTitle(_ a: ServiceStatus.Account) -> String {
+        a.account.flatMap { $0.isEmpty ? nil : $0 } ?? a.name
+    }
+
+    /// Ник и имя аккаунта в tg-read: по ним различаются двое с одинаковым именем.
+    public static func accountHint(_ a: ServiceStatus.Account) -> String {
+        a.username.flatMap { $0.isEmpty ? nil : "@\($0) · \(a.name)" } ?? a.name
+    }
+
+    public static func accountState(_ a: ServiceStatus.Account) -> String {
+        a.authLost != nil ? "нужен вход" : a.online == false ? "нет связи" : "подключён"
+    }
+
+    public static let accountDefault = "Если аккаунт не назван, ассистент читает тот, что отмечен «по умолчанию»."
+
+    public static func model(_ id: Model.ID) -> (title: String, program: String) {
+        switch id {
+        case .claude: ("Claude", "Claude Code")
+        case .codex: ("GPT", "Codex")
+        case .antigravity: ("Gemini", "Antigravity CLI")
+        case .gemini: ("Gemini", "Gemini CLI")
+        case .kimi: ("Kimi", "Kimi Code")
+        }
+    }
+
+    public static func modelHint(_ m: Model, justConnected: Bool) -> String {
+        if m.id == .antigravity, m.state == .missing { return "Antigravity CLI или Gemini CLI" }
+        let program = model(m.id).program
+        if m.state == .conflict { return m.note.isEmpty ? program : "\(program). \(m.note)" }
+        return m.state == .connected && justConnected ? "\(program). Откройте новый сеанс." : program
+    }
+
+    public static let modelsUnknown = "Не получилось узнать, какие программы установлены."
+    public static let modelFailed = "Не получилось. Попробуйте ещё раз."
 
     public static func symbol(_ h: Health) -> String {
         switch h {

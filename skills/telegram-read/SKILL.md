@@ -13,6 +13,7 @@ description: Читает чаты Telegram пользователя (личны
 
 ```bash
 T=~/projects/other/tg-read/tg_read.py
+[ -e "$T" ] || T="$(dirname "$(dirname "$(readlink "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/telegram-read")")")/tg_read.py"  # скилл подключило приложение TG-Read: инструмент внутри него
 $T status                                   # вошли ли и под кем
 $T chats -q "часть названия" -n 30          # найти чат: id, тип, название, непрочитано
 $T history "ЧАТ" --days 7 -o "<scratchpad>/chat.md"
@@ -177,7 +178,7 @@ $T forms "<scratchpad>/chat.md" аренда байк 1500   # офлайн: ш�
 
 ## Отправка и управление
 
-Режим показывает `$T access`. Меняет его только пользователь, в своём терминале: `/usr/local/opt/tg-readd/bin/tg-readd access`. Сам эту команду не запускай.
+Режим показывает `$T access`. Меняет его только пользователь: в окне приложения TG-Read или в своём терминале (`/usr/local/opt/tg-readd/bin/tg-readd access`). Сам эту команду не запускай.
 
 ```bash
 $T send "ЧАТ" [--reply ID] --text "…"       # write: без разметки; длинный текст — через stdin; печатает #id

@@ -7,13 +7,16 @@ public struct ServiceStatus: Decodable, Equatable, Sendable {
     public struct Account: Decodable, Equatable, Identifiable, Sendable {
         public let name: String
         public let account: String?
+        public let username: String?
+        public let isDefault: Bool?
         public let authLost: AuthLost?
         public let online: Bool?
         public let network: String?
         public var id: String { name }
 
         enum CodingKeys: String, CodingKey {
-            case name, account, online, network
+            case name, account, username, online, network
+            case isDefault = "default"
             case authLost = "auth_lost"
         }
     }
@@ -27,9 +30,13 @@ public struct ServiceStatus: Decodable, Equatable, Sendable {
     public let accounts: [Account]?
     public let authLost: AuthLost?
     public let access: String?  // read, write или full; прежние версии службы поля не знают
+    public let telethon: String?
+
+    /// Служба прежней версии режим из окна не примет: ей нужен терминал. Узнаём её по полю, которое появилось вместе с этим умением.
+    public var canSwitchAccess: Bool { telethon != nil }
 
     enum CodingKeys: String, CodingKey {
-        case started, online, network, accounts, access
+        case started, online, network, accounts, access, telethon
         case readyAt = "ready_at"
         case offlineSince = "offline_since"
         case lastOk = "last_ok"

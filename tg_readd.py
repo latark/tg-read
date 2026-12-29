@@ -26,6 +26,7 @@
                                       --account — ещё один аккаунт; после отзыва сессии login заменяет её сам
   tg-readd logout [--account ИМЯ | --all]   завершить сессию в Telegram и удалить её ключ (--all — и запись целиком)
   tg-readd access [read|write|full]   режим: показать или сменить (файл root, спросит sudo); правила режимов — tg_access.py
+  tg-readd apply-access               перезапустить процесс, если в файле root уже другой режим (зовёт приложение TG-Read)
   tg-readd lock-key                   пересоздать запись так, чтобы без окна её читал только хранитель
   serve --guarded --key-fd N --listen-fd M   запускает хранитель; вручную не используется
 
@@ -74,7 +75,7 @@ import sys
 import time
 from datetime import UTC, datetime
 
-from telethon import TelegramClient, errors, utils
+from telethon import TelegramClient, __version__, errors, utils
 from telethon.errors import AuthKeyNotFound, InvalidBufferError, InvalidChecksumError, RPCError
 from telethon.extensions import BinaryReader
 from telethon.network import MTProtoSender
@@ -127,7 +128,7 @@ RECONNECT_BASE = 5  # первая пауза, с (дальше удваивае
 RECONNECT_FLOOD = 15  # …после ошибки 429
 RECONNECT_MAX = 300  # потолок паузы между попытками подключиться к Telegram, с
 CONNECT_TIMEOUT = 40  # одно подключение вместе с проверкой сессии (GetState), с
-VERSION = "1.1.0"  # выпуск tg-read, виден в Telegram («Устройства»); та же — в app/mac/Resources/Info.plist и у клиента (тест)
+VERSION = "1.2.0"  # выпуск tg-read, виден в Telegram («Устройства»); та же — в app/mac/Resources/Info.plist и у клиента (тест)
 CONNECT_GAP = 1.0  # между подключениями разных аккаунтов: адрес у них один, а лимит Telegram — на адрес, с
 CLOSE_TIMEOUT = 15  # закрыть прежнее соединение, с
 STABLE_AFTER = 60  # связь продержалась столько — счёт неудач с начала (первая попытка сразу), с
@@ -1528,7 +1529,7 @@ class Daemon:
         self.stop_reason = None
         self.stopped = asyncio.Event()
         self.code = code_hash()
-        self.me_text = ""
+        self.me_text = self.username = ""
         self.network = ""  # пока подключаемся или ждём сеть — что именно (в status)
         self.crash = None  # start_account: неожиданный сбой проверки (одного из нескольких аккаунтов)
         self._sock_path = ""
@@ -1622,7 +1623,7 @@ class Daemon:
         rid = msg.get("id")
         if op == "hello":
             dc, ip, port = self.backend.dc()
-            return {"id": rid, "proto": PROTO, "dc": dc, "ip": ip, "port": port}
+            return {"id": rid, "proto": PROTO, "dc": dc, "ip": ip, "port": port, "telethon": __version__}
         if op == "status":
             return {"id": rid, "status": self.status()}
         if op == "stop":
@@ -1955,7 +1956,8 @@ class Daemon:
         dc = self.backend.dc()[0]
         return {
             "proto": PROTO, "pid": os.getpid(), "started": self.started, "now": time.time(), "last_call": self.last_call,
-            "idle_hours": self.idle_hours, "dc": dc, "account": self.me_text, "stats": dict(self.stats),
+            "idle_hours": self.idle_hours, "dc": dc, "account": self.me_text, "username": self.username,
+            "telethon": __version__, "stats": dict(self.stats),
             "recent_refusals": list(self.recent_refusals), "code": self.code, "code_now": code_hash(), "network": self.network,
             "key_note": self.key_note, "ready_at": self.ready_at, "last_ok": self.last_ok, "fail_streak": self.fail_streak,
             "auth_lost": dict(self.auth_lost) if self.auth_lost else None, "name": self.name,
@@ -2024,8 +2026,8 @@ class Hub:
 
     @staticmethod
     def brief(d):
-        return {"name": d.name, "account": d.me_text, "ready": bool(d.ready_at) and d.online(), "auth_lost": dict(d.auth_lost) if d.auth_lost else None,
-                "network": d.network}
+        return {"name": d.name, "account": d.me_text, "username": d.username, "ready": bool(d.ready_at) and d.online(),
+                "auth_lost": dict(d.auth_lost) if d.auth_lost else None, "network": d.network}
 
     def status(self):
         """Ответ status: поля первого аккаунта (как у процесса с одним аккаунтом), суммы счётчиков и список «accounts».
@@ -2046,9 +2048,9 @@ class Hub:
         st["fail_streak"] = max(x["fail_streak"] for x in all_st)
         st["network"] = "; ".join(f"{x['name']}: {x['network']}" for x in all_st if x["network"]) if len(all_st) > 1 else all_st[0]["network"]
         st["account"] = ", ".join(f"{x['name']} ({x['account'] or '—'})" for x in all_st) if len(all_st) > 1 else all_st[0]["account"]
-        st["accounts"] = [{k: x[k] for k in ("name", "account", "ready_at", "auth_lost", "last_ok", "fail_streak", "network", "stats", "online",
-                                             "offline_since", "last_call", "flood_until", "busy")}
-                          for x in all_st]
+        keys = ("name", "account", "username", "ready_at", "auth_lost", "last_ok", "fail_streak", "network", "stats", "online",
+                "offline_since", "last_call", "flood_until", "busy")
+        st["accounts"] = [{**{k: x[k] for k in keys}, "default": x["name"] == self.default} for x in all_st]
         return st
 
 
@@ -2555,7 +2557,14 @@ async def start_account(daemon, hub, many=False):
     forget_auth_lost(name)
     me = backend.me
     daemon.me_text = " ".join(filter(None, [getattr(me, "first_name", None), getattr(me, "last_name", None)]))[:80]
+    daemon.username = own_username(me)
     return "ok"
+
+
+def own_username(me):
+    """Ник владельца аккаунта: основной или первый действующий из нескольких. Остаются только знаки, из которых ники состоят."""
+    names = [getattr(me, "username", None), *(u.username for u in getattr(me, "usernames", None) or [] if getattr(u, "active", False))]
+    return re.sub(r"[^A-Za-z0-9_]", "", next(filter(None, names), ""))[:32]
 
 
 def launchctl(*args):
@@ -3299,7 +3308,8 @@ def cmd_kickstart(args):
     return 3
 
 
-HUMAN_ONLY = ("login", "logout", "lock-key", "setup", "activate", "stop", "reset")   # и access с режимом; Claude выполняет только status и kickstart
+# И access с режимом. Claude выполняет только status и kickstart; apply-access зовёт приложение
+HUMAN_ONLY = ("login", "logout", "lock-key", "setup", "activate", "stop", "reset")
 
 
 def require_terminal(cmd):
@@ -3380,6 +3390,27 @@ def restart_for_access(args):
     if code == 0:
         print("Процесс перезапущен. Ассистенту нужен новый сеанс: список инструментов MCP-сервер составляет при старте.")
     return code
+
+
+def cmd_apply_access(args):
+    """Перезапустить процесс, если он работает не в том режиме, что записан в файле root. Сам режим не меняет, поэтому терминал человека не
+    нужен. Остановленный процесс не поднимает: сокет держит launchd, и сначала смотрим state.json, а уже потом подключаемся."""
+    if ACCESS_AS_ROOT:
+        print("Здесь процесс перезапускает сама команда tg-readd access.")
+        return 0
+    was = state_load()
+    if not (was.get("running") and pid_alive(was.get("pid"))):
+        print("Процесс не запущен: режим вступит в силу при запуске.")
+        return 0
+    st, _ = process_view()
+    if st is None:
+        print("Процесс не ответил: режим вступит в силу после перезапуска. Подробности — tg-readd status.")
+        return 1
+    mode = read_access()[0]
+    if st.get("access", "read") == mode:  # процесс прежней версии поля не отдаёт: он умеет только читать
+        print(f"Процесс уже работает в режиме {mode}.")
+        return 0
+    return restart_for_access(args)
 
 
 def wait_up(seconds, since):
@@ -3474,7 +3505,7 @@ def main():
     sv.add_argument("--supervised", action="store_true")
     sv.add_argument("--idle-hours", type=float, default=IDLE_HOURS,
                     help="остановиться после стольких часов без запросов (по умолчанию 0 — не останавливаться)")
-    for name in ("status", "stop", "reset", "kickstart", "activate", "lock-key", "setup"):
+    for name in ("status", "stop", "reset", "kickstart", "apply-access", "activate", "lock-key", "setup"):
         sub.add_parser(name)
     ac = sub.add_parser("access", help="режим доступа: показать или сменить (сменить может только человек)")
     ac.add_argument("mode", nargs="?", choices=("read", "write", "full"))
@@ -3489,7 +3520,10 @@ def main():
     who.add_argument("--all", action="store_true", help="из всех аккаунтов и удалить запись целиком, с api_id и api_hash")
     args = p.parse_args()
     try:
-        if args.cmd in HUMAN_ONLY or args.cmd == "access" and args.mode:
+        # Уже root и вопрос задан — пароль человек ввёл в sudo или в системном окне приложения TG-Read, а у окна терминала нет.
+        # На Linux такого приложения нет: команду зовёт только sudo из терминала
+        by_root = args.cmd == "access" and args.confirmed and os.geteuid() == 0 and not ACCESS_AS_ROOT
+        if args.cmd in HUMAN_ONLY or args.cmd == "access" and args.mode and not by_root:
             require_terminal(args.cmd)
         if args.cmd == "serve":
             sys.exit(serve_main(args))

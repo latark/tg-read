@@ -21,10 +21,36 @@ latest_tag() {
   echo "$to"
 }
 
+# Приложение TG-Read, а не чужая программа с тем же именем
+ours() {
+  [ ! -L "$1" ] && [ "$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$1/Contents/Info.plist" 2>/dev/null)" = local.tg-read.bar ]
+}
+
+absent() { [ ! -e "$1" ] && [ ! -L "$1" ]; }
+
+# Ссылка $1, которую оставил keep_path: ведёт ровно на общую копию $2 (самой копии может уже не быть)
+linked() { [ -L "$1" ] && [ "$(/usr/bin/readlink "$1")" = "$2" ]; }
+
+# Куда поставить приложение: в общую папку «Программы» ($1), а если туда нельзя — в свою ($2). Нашу ссылку в своей папке заменит build-app.sh
+app_dir() {
+  local app=$1/TG-Read.app own=$2/TG-Read.app
+  if [ -w "$1" ] && { absent "$app" || { ours "$app" && [ -w "$app" ]; }; }; then echo "$1"; return; fi
+  if absent "$own" || ours "$own" || linked "$own" "$app"; then echo "$2"; return; fi
+  return 1
+}
+
+# Прежние версии ставились в папку пользователя, и настройки ассистентов ведут внутрь той копии. Вместо неё ($1) — ссылка на новую ($2);
+# прежняя уходит во временную папку $3. Чужое не трогаем, а не было копии — не нужна и ссылка. -ef: своя папка бывает ссылкой на общую
+keep_path() {
+  if ! ours "$1" || [ "$1" -ef "$2" ]; then return 0; fi
+  /bin/mv -- "$1" "$3/prev.app" || return 1
+  /bin/ln -s -- "$2" "$1" || { /bin/mv -- "$3/prev.app" "$1"; return 1; }
+}
+
 main() {
   export PATH=/usr/bin:/bin:/usr/sbin:/sbin LANG=en_US.UTF-8
   TMPDIR=$(/usr/bin/getconf DARWIN_USER_TEMP_DIR) && export TMPDIR
-  local clt=/Library/Developer/CommandLineTools url=https://github.com/latark/tg-read tag py work installer uv p answer
+  local clt=/Library/Developer/CommandLineTools url=https://github.com/latark/tg-read tag py work installer uv p answer apps old=$HOME/Applications
   py=$clt/Library/Frameworks/Python3.framework/Versions/3.9/bin/python3
   [ -t 0 ] && [ -t 1 ] || stop "Запустите эту строку сами, в приложении «Терминал»."
   [ "$(/usr/bin/id -u)" != 0 ] || stop "Без sudo: пароль администратора установщик спросит сам."
@@ -64,13 +90,17 @@ main() {
   /usr/local/opt/tg-readd/bin/tg-readd setup || echo "Вход не закончен. Его можно повторить из приложения TG-Read."
 
   say "Приложение для строки меню (сборка — около минуты)"
-  if /usr/bin/env -i HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" PATH=/usr/bin:/bin:/usr/sbin:/sbin "$work/src/app/mac/scripts/build-app.sh" "$HOME/Applications" >"$work/build.log" 2>&1; then
+  apps=$(app_dir /Applications "$old") || stop "Служба работает. Приложение не поставлено: в папке $old уже есть другая программа TG-Read."
+  if /usr/bin/env -i HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" PATH=/usr/bin:/bin:/usr/sbin:/sbin "$work/src/app/mac/scripts/build-app.sh" "$apps" >"$work/build.log" 2>&1; then
     # Открытое приложение прежней версии: закрыть, иначе open только покажет его
     if /usr/bin/pkill -x -U "$(/usr/bin/id -u)" TgReadBar; then
       for p in 1 2 3 4 5 6 7 8 9 10; do /usr/bin/pgrep -x -U "$(/usr/bin/id -u)" TgReadBar >/dev/null || break; /bin/sleep 0.3; done
     fi
-    /usr/bin/open "$HOME/Applications/TG-Read.app"
-    echo "Готово. Значок TG-Read — в строке меню; там же настройка для вашего ассистента."
+    if [ "$apps" != "$old" ]; then
+      keep_path "$old/TG-Read.app" "$apps/TG-Read.app" "$work" || echo "Прежняя копия осталась в папке $old: заменить её ссылкой не получилось."
+    fi
+    /usr/bin/open "$apps/TG-Read.app"
+    echo "Готово. Значок TG-Read — в строке меню; в его окне подключите свою модель."
   else
     /usr/bin/tail -n 15 "$work/build.log" >&2
     stop "Служба работает, а приложение не собралось. Обновите Command Line Tools (Настройки → Основные → Обновление ПО) и повторите строку."

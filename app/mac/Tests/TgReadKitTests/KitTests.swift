@@ -62,13 +62,74 @@ private func status(_ json: String) throws -> ServiceStatus {
 @Test func accessMode() throws {
     #expect(try status(#"{"started":1,"access":"write"}"#).access == "write")
     #expect(try status(#"{"started":1}"#).access == nil)
-    #expect(Words.access(nil).title == "Только чтение")
-    #expect(Words.access("admin").title == "Только чтение")
-    #expect(Words.access("write").title == "Чтение и сообщения")
-    #expect(Words.access("full").title == "Полный доступ")
-    #expect(Words.missing("access", access: "read").contains("ещё раз"))
-    #expect(Words.missing("access", access: nil).contains("новая версия"))
-    #expect(Words.missing("login", access: "read").contains("новая версия"))
+    #expect(AccessMode(service: nil) == .read)
+    #expect(AccessMode(service: "admin") == .read)
+    #expect(AccessMode.allCases.map { Words.access($0).title } == ["Чтение", "Сообщения", "Полный доступ"])
+    #expect(try !status(#"{"started":1,"access":"read"}"#).canSwitchAccess)  // служба прежней версии
+    #expect(try status(#"{"started":1,"telethon":"1.46.0"}"#).canSwitchAccess)
+}
+
+@Test func accessScript() {
+    for (mode, word) in [(AccessMode.read, "только читать"), (.write, "писать от вашего имени"), (.full, "удалять")] {
+        let command =
+            "/usr/bin/env -i PATH=/usr/bin:/bin /usr/local/opt/tg-readd/bin/tg-readd access \(mode.rawValue) --confirmed"
+        #expect(mode.script.hasPrefix("do shell script \"\(command)\" with prompt \""))
+        #expect(mode.script.hasSuffix("\" with administrator privileges"))
+        #expect(mode.script.filter { $0 == "\"" }.count == 4)  // кавычка в тексте оборвала бы строку AppleScript
+        #expect(!mode.script.contains("\\"))
+        #expect(mode.script.contains(word) && mode.script.contains("«\(Words.access(mode).title)»"))
+    }
+    #expect(AccessMode.outcome(code: 0, errors: "") == .saved)
+    #expect(AccessMode.outcome(code: 1, errors: "0:9: execution error: User canceled. (-128)") == .cancelled)
+    #expect(AccessMode.outcome(code: 1, errors: "0:9: execution error: Режим не изменён (1)") == .failed)
+    #expect(AccessMode.outcome(code: -1, errors: "") == .failed)
+}
+
+@Test func accountsWithSameName() throws {
+    let json = #"""
+        {"started":1,"accounts":[{"name":"main","account":"Анна","username":"anna","default":true,"online":true},
+        {"name":"work","account":"Анна","username":"","online":false},{"name":"x","auth_lost":{"error":"X"}}]}
+        """#
+    let a = try #require(try status(json).accounts)
+    #expect(a.map(Words.accountTitle) == ["Анна", "Анна", "x"])
+    #expect(a.map(Words.accountHint) == ["@anna · main", "work", "x"])
+    #expect(a.map(Words.accountState) == ["подключён", "нет связи", "нужен вход"])
+    #expect(a.map(\.isDefault) == [true, nil, nil])
+}
+
+@Test func tints() {
+    let names = ["main", "om", "work", "a", "b", "c", "d", "e"]
+    let all = Tint.numbers(names, of: 8)
+    #expect(Set(all.values).count == 8)
+    #expect(Tint.numbers(names, of: 8) == all)
+    #expect(Tint.numbers(names + ["лишний"], of: 8).count == 9)  // аккаунтов больше, чем цветов
+}
+
+@Test func modelList() throws {
+    let json = #"""
+        {"models":[{"id":"claude","state":"missing","note":""},{"id":"codex","state":"connected","note":""},
+        {"id":"kimi","state":"conflict","note":"Занято."}]}
+        """#
+    let list = try #require(Model.list(Data(json.utf8)))
+    #expect(list.map(\.id) == [.codex, .kimi, .claude])
+    #expect(Words.modelHint(list[0], justConnected: true) == "Codex. Откройте новый сеанс.")
+    #expect(Words.modelHint(list[0], justConnected: false) == "Codex")
+    #expect(Words.modelHint(list[1], justConnected: false) == "Kimi Code. Занято.")
+    #expect(Model.list(Data("сбой".utf8)) == nil)
+}
+
+@Test func geminiPrograms() throws {
+    func rows(_ antigravity: String, _ gemini: String) throws -> [String] {
+        let json =
+            #"{"models":[{"id":"antigravity","state":"\#(antigravity)","note":""},{"id":"gemini","state":"\#(gemini)","note":""}]}"#
+        let list = try #require(Model.list(Data(json.utf8)))
+        #expect(list.allSatisfy { Words.model($0.id).title == "Gemini" })
+        return list.map { Words.modelHint($0, justConnected: false) }
+    }
+    #expect(try rows("available", "connected") == ["Antigravity CLI", "Gemini CLI"])
+    #expect(try rows("available", "missing") == ["Antigravity CLI"])
+    #expect(try rows("missing", "available") == ["Gemini CLI"])
+    #expect(try rows("missing", "missing") == ["Antigravity CLI или Gemini CLI"])
 }
 
 @Test func realSocket() async throws {
