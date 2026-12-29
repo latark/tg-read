@@ -67,11 +67,13 @@ import os
 import pwd
 import random
 import re
+import select
 import signal
 import socket
 import struct
 import subprocess
 import sys
+import termios
 import time
 from datetime import UTC, datetime
 
@@ -128,7 +130,7 @@ RECONNECT_BASE = 5  # первая пауза, с (дальше удваивае
 RECONNECT_FLOOD = 15  # …после ошибки 429
 RECONNECT_MAX = 300  # потолок паузы между попытками подключиться к Telegram, с
 CONNECT_TIMEOUT = 40  # одно подключение вместе с проверкой сессии (GetState), с
-VERSION = "1.2.0"  # выпуск tg-read, виден в Telegram («Устройства»); та же — в app/mac/Resources/Info.plist и у клиента (тест)
+VERSION = "1.3.0"  # выпуск tg-read, виден в Telegram («Устройства»); та же — в app/mac/Resources/Info.plist и у клиента (тест)
 CONNECT_GAP = 1.0  # между подключениями разных аккаунтов: адрес у них один, а лимит Telegram — на адрес, с
 CLOSE_TIMEOUT = 15  # закрыть прежнее соединение, с
 STABLE_AFTER = 60  # связь продержалась столько — счёт неудач с начала (первая попытка сразу), с
@@ -764,9 +766,8 @@ def kc_write(value, service=SERVICE, trusted=KEYGUARD, lock_to_guardian=True):
         raise SystemExit("не удалось сохранить ключ в Связку ключей: " + (r.stderr.strip()[:200] or "запись не появилась"))
     if not lock_to_guardian:  # запасная копия на время lock-key: под замком (-T ""), без хранителя; удаляется в конце
         return
-    print("macOS/security сейчас спросит строкой «(deprecated) password to unlock default:» пароль Связки «Вход» (это "
-          "пароль входа в Mac; «deprecated» — пометка Apple у утилиты security, ни на что не влияет). Он нужен, чтобы "
-          "оставить в partition list только хранителя ключа.", flush=True)
+    print("Введите пароль Mac ещё раз: с ним macOS закроет ключ Telegram от других программ (это пароль Связки «Вход», обычно он тот же). "
+          "Строка будет такой: «(deprecated) password to unlock default:», пометка «deprecated» ни на что не влияет.", flush=True)
     r = subprocess.run(["/usr/bin/security", "set-generic-password-partition-list", "-S", f"cdhash:{cdhash}",
                         "-a", ACCOUNT, "-s", service], check=False,
                        stdout=subprocess.DEVNULL)  # пароль security спрашивает через терминал (/dev/tty); в stdout —
@@ -2614,7 +2615,7 @@ def cmd_stop(args):
     return 1
 
 
-def cmd_activate(args):
+def cmd_activate(args, hint=True):
     """Для ВАШЕГО пользователя (без sudo): каталоги состояния и журнала (700) и загрузка LaunchAgent из /Library/LaunchAgents.
     Запускается из корневой установки, поэтому подменить этот шаг (он трогает домашнюю папку) нельзя."""
     check_installed()
@@ -2637,8 +2638,9 @@ def cmd_activate(args):
             break
     if r.returncode != 0:
         raise SystemExit("launchctl bootstrap не удался: " + (r.stderr.strip()[:200] or str(r.returncode)))
-    print("Агент загружен. Если записи в Связке ещё нет или она не привязана к хранителю, процесс сообщит об этом в журнале и не "
-          "запустится: дальше tg-readd login (входа не было) или tg-readd lock-key (запись из прежней версии). Проверка: tg-readd status")
+    if hint:
+        print("Агент загружен. Если записи в Связке ещё нет или она не привязана к хранителю, процесс сообщит об этом в журнале и не "
+              "запустится: дальше tg-readd login (входа не было) или tg-readd lock-key (запись из прежней версии). Проверка: tg-readd status")
     return 0
 
 
@@ -2781,6 +2783,7 @@ async def sign_in_interactive(client):
 
 
 QR_ROUNDS = 6  # сколько кодов показать (каждый живёт ~30 с), потом — отказ
+QR_LINES = 36  # столько строк нужно окну: сам код — около 23, над ним пояснение
 QR_HELP = ("Вход по QR-коду. На телефоне, где открыт нужный аккаунт: Telegram → Настройки → Устройства → «Подключить "
            "устройство» — и наведите камеру на код ниже. Telegram спросит подтверждение: устройство «tg-read (только "
            "чтение)». После сканирования вход завершится в течение ~30 с; код обновляется сам. Отмена — Ctrl-C.")
@@ -2791,14 +2794,32 @@ def qr_url(token):
 
 
 async def qr_sleep(seconds):   # отдельно — тест подменяет
-    await asyncio.sleep(seconds)
+    """Ждёт срок кода. True — человек нажал Enter: телефона нет, нужен вход по номеру."""
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if select.select([sys.stdin], [], [], 0)[0]:
+            sys.stdin.readline()
+            return True
+        await asyncio.sleep(0.2)
+    return False
+
+
+def qr_screen():
+    """Готовит окно к коду: лишний Enter после вставки api_hash не должен сойти за «телефона нет», а в обычное окно (24 строки) код не влезает."""
+    with contextlib.suppress(OSError, ValueError, AttributeError, termios.error):
+        termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
+        size = os.get_terminal_size(sys.stdout.fileno())
+        if size.lines < QR_LINES:
+            print(f"\x1b[8;{QR_LINES};{max(size.columns, 100)}t", end="", flush=True)
 
 
 async def sign_in_qr(client, except_ids=()):
     """Вход по QR (https://core.telegram.org/api/qr-login): показываем токен, пока он жив, затем спрашиваем снова — принятый
     токен даёт loginTokenSuccess (или перенос на другой DC), непринятый — новый токен. Обновлений Telegram логин-клиент не
     получает (receive_updates=False), поэтому ждём срок токена, а не updateLoginToken."""
+    qr_screen()
     request = functions.auth.ExportLoginTokenRequest(client.api_id, client.api_hash, list(except_ids))
+    by_phone = False
     for shown in range(QR_ROUNDS + 1):
         try:
             resp = await client(request)
@@ -2813,12 +2834,14 @@ async def sign_in_qr(client, except_ids=()):
             return await client._on_login(resp.authorization.user)
         if not isinstance(resp, types.auth.LoginToken):
             raise SystemExit(f"Неожиданный ответ Telegram на вход по QR ({type(resp).__name__}) — запустите login заново.")
+        if by_phone:
+            return await sign_in_interactive(client)
         if shown == QR_ROUNDS:
             break
         left = (resp.expires - datetime.now(UTC)).total_seconds()
-        print("\x1b[2J\x1b[H" + QR_HELP + "\n\n" + qr_text(qr_url(resp.token)) + f"\n\nКод {shown + 1} из {QR_ROUNDS}.",
-              flush=True)
-        await qr_sleep(min(max(left, 5), 60))
+        print("\x1b[2J\x1b[H" + QR_HELP + "\n\n" + qr_text(qr_url(resp.token)) + f"\n\nКод {shown + 1} из {QR_ROUNDS}. "
+              "Нет телефона под рукой — нажмите Enter: войдёте по номеру и коду.", flush=True)
+        by_phone = await qr_sleep(min(max(left, 5), 60))   # Enter мог быть нажат уже после сканирования: сначала спросим Telegram о коде
     raise SystemExit("QR-код так и не отсканировали — запустите login --qr заново.")
 
 
@@ -2930,6 +2953,30 @@ async def revoked_account(ring):
     return None
 
 
+APP_URL = "https://my.telegram.org/apps"
+APP_HELP = f"""Telegram просит каждого завести свои ключи приложения. Это бесплатно и нужно один раз.
+Сейчас откроется {APP_URL}. Там:
+  1. Войдите по своему номеру: код придёт сообщением в Telegram.
+  2. Откройте API development tools. В App title и Short name впишите любое название латиницей, остальное не меняйте, нажмите Create application.
+     Приложение уже есть — страница сразу покажет его ключи.
+  3. Скопируйте сюда App api_id, затем App api_hash. Никому их не показывайте."""
+
+
+def open_telegram_site():   # отдельно — тест подменяет. На Linux вход идёт под root: браузер оттуда не открываем, адрес уже на экране
+    if sys.platform == "darwin":
+        subprocess.run(["/usr/bin/open", APP_URL], check=False, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def ask_valid(ask, question, pattern, hint):
+    """Ответ по образцу; опечатка — ещё попытка, а не новая установка."""
+    for _ in range(3):
+        value = ask(question).strip()
+        if re.fullmatch(pattern, value):
+            return value
+        print(hint)
+    raise SystemExit(hint)
+
+
 async def cmd_login(args):
     """Вход в аккаунт. Записи нет — спрашивает api_id и api_hash (один раз: дальше они берутся из записи), имя — «main»
     или --account. Запись есть — добавляет аккаунт --account ИМЯ или заменяет сессию, которую Telegram уже не принимает
@@ -2961,14 +3008,11 @@ async def cmd_login(args):
                 other[1] = await session_uid(api_id, api_hash, other[2]) or 0
     else:
         name = name or DEFAULT_NAME
-        print("api_id и api_hash — на https://my.telegram.org → API development tools. Их спрошу один раз: следующие входы "
-              "и другие аккаунты возьмут их сами.")
-        raw_id = input("api_id: ").strip()
-        if not (raw_id.isascii() and raw_id.isdigit()):
-            raise SystemExit("api_id — это число со страницы my.telegram.org (App api_id).")
-        api_hash = getpass.getpass("api_hash (ввод скрыт): ").strip()
-        if not re.fullmatch(r"[A-Za-z0-9]+", api_hash):
-            raise SystemExit("api_hash — строка из букв и цифр со страницы my.telegram.org (App api_hash).")
+        print(APP_HELP, flush=True)
+        open_telegram_site()
+        raw_id = ask_valid(input, "api_id: ", r"[0-9]+", "api_id — это число со страницы my.telegram.org (App api_id).")
+        api_hash = ask_valid(getpass.getpass, "api_hash (при вставке ничего не видно, так и должно быть): ", r"[A-Za-z0-9]+",
+                             "api_hash — строка из букв и цифр со страницы my.telegram.org (App api_hash).")
         api_id, ring = int(raw_id), None
     client = make_login_client(api_id, api_hash)
     try:
@@ -3462,34 +3506,54 @@ def run_lock_key(args):
     return 1
 
 
+def show_ready(args, seconds=15):
+    """Конец setup: только что запущенный процесс ещё подключается к Telegram, и «нет связи» в эту секунду — не беда, а ожидание.
+    Всё в порядке — одна строка; связи так и нет, вход не принят, есть замечания, ответа нет — полный status."""
+    end = time.monotonic() + seconds
+    while True:
+        reply = asyncio.run(request_socket("status"))
+        st = reply.get("status") if isinstance(reply, dict) else None
+        if not isinstance(st, dict):
+            break
+        accounts = st.get("accounts") if isinstance(st.get("accounts"), list) else []
+        if not offline_lines(st, accounts if len(accounts) > 1 else []):
+            if st.get("auth_lost") or any(isinstance(a, dict) and a.get("auth_lost") for a in accounts) or st.get("key_note") or install_notes():
+                break
+            print(f"Связь с Telegram есть. Аккаунты: {clean_text(st.get('account') or '', 400) or '—'}. Режим: {access_line(st.get('access'))}")
+            return
+        if time.monotonic() >= end:
+            break
+        time.sleep(0.5)
+    cmd_status(args)
+
+
 def cmd_setup(args):
     """Всё, что остаётся пользователю после установки, одной командой: загрузить агент; запись в Связке есть —
     привязать к хранителю (lock-key), нет — войти в Telegram (login; спросит, по QR-коду или по номеру); поднять процесс и сказать итог одной строкой.
     Любой сбой проверки (security, ответ процесса, время старта) — «не привязано / не поднялось», а не «всё хорошо»."""
     t0 = time.time()
-    if cmd_activate(args) != 0:
+    if cmd_activate(args, hint=False) != 0:
         return 1
     have = kc_exists() or kc_exists(SPARE)   # неизвестно (сбой security) — SystemExit: ни login, ни lock-key вслепую;
     # одна запасная (прерванная замена) — тоже lock-key: login с ней откажет
     if have and wait_up(8, t0):
-        print("Запись в Связке уже привязана к хранителю: свежий процесс прочитал ключ без окна, пересоздавать её не нужно.")
+        print("Вход в Telegram уже есть, ключ на месте.")
         if kc_exists(SPARE):
             print(f"Осталась запасная запись {SPARE} от прерванной замены: tg-readd lock-key спросит, какую оставить.")
-        cmd_status(args)
+        show_ready(args)
         ok = True
     elif have:
         print("В Связке есть запись tg-read, но хранитель её без окна не прочитал: привязываю (lock-key).", flush=True)
         ok = run_lock_key(args) == 0
     else:
         print("Входа в Telegram ещё не было.", flush=True)
-        qr = input("Телефон, где открыт Telegram, под рукой? Enter — войти по QR-коду, н — по номеру и коду: ").strip().lower()
-        asyncio.run(cmd_login(argparse.Namespace(account=None, qr=qr not in ("н", "нет", "n", "no"))))
+        asyncio.run(cmd_login(argparse.Namespace(account=None, qr=True)))   # нет телефона — Enter под кодом: вход по номеру
         launchctl("bootout", f"gui/{os.getuid()}/{LABEL}")
         ok = wait_down(10)
         t1 = time.time()
         ok = ok and cmd_kickstart(args) == 0 and wait_up(5, t1)
         if ok:
-            cmd_status(args)
+            show_ready(args)
     print("ИТОГ: процесс tg-read поднялся без окна — готово." if ok else
           "ИТОГ: процесс не поднялся — см. tg-readd status и журнал; окно про ключ, если появится, — «Отказать».")
     return 0 if ok else 1

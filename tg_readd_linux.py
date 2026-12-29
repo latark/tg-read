@@ -238,9 +238,8 @@ def cmd_setup(args):
         code = d.cmd_kickstart(args)
         if code != 4:  # 4 — Telegram не принимает сессию
             return code
-    qr = input("Телефон, где открыт Telegram, под рукой? Enter — войти по QR-коду, н — по номеру и коду: ").strip().lower()
     try:
-        asyncio.run(d.cmd_login(argparse.Namespace(account=None, qr=qr not in ("н", "нет", "n", "no"))))
+        asyncio.run(d.cmd_login(argparse.Namespace(account=None, qr=True)))   # нет телефона — Enter под кодом: вход по номеру
     except BaseException:
         if d._STOPPED_FOR_KEY:  # вход остановил службу, а сам не удался
             d.restart_after_key_change(args)

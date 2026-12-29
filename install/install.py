@@ -760,6 +760,7 @@ def keep_access(root_dir, tree):
 
 
 def _install_in(mode, sha, sums, repo, test, user, uhome, work, opt_dir, plist_dir, root_dir, plist_path, latest=False, pam_dir=PAM_DIR):
+    first = latest and mode == "install" and not os.path.lexists(root_dir) and not installed_commit(root_dir)
     print("== 1/6. Копия репозитория и коммит " + sha)
     if latest:
         fetch_github(work + "/repo.git", gh_token(user, test))
@@ -777,10 +778,14 @@ def _install_in(mode, sha, sums, repo, test, user, uhome, work, opt_dir, plist_d
     if latest:
         if mode == "update" or installed_commit(root_dir):   # первой установке сравнивать не с чем
             check_descends(work, root_dir, sha)
-        # SHA пришёл не из вставленной команды, а с GitHub: человек видит, что ставится, и решает сам
-        print(safe_text(f"   Изменилось в коде под root с прошлой установки: {', '.join(root_changes(work, root_dir, sha)) or 'ничего'}"))
+        # SHA пришёл не из вставленной команды, а с GitHub: при обновлении человек видит, что меняется, и решает сам. Первая установка —
+        # без вопроса: сравнивать не с чем, а согласие — сама строка и пароль. Папка установки есть — уже не первая
+        if first:
+            print("   Первая установка: ставится последний выпуск.")
+        else:
+            print(safe_text(f"   Изменилось в коде под root с прошлой установки: {', '.join(root_changes(work, root_dir, sha)) or 'ничего'}"))
         # вопрос и в --test-root: тест подменяет confirm и проверяет, что без «y» ничего не ставится
-        if not confirm("   Ставить этот выпуск? [y/N] "):
+        if not first and not confirm("   Ставить этот выпуск? [y/N] "):
             die("отменено")
     else:
         print("   Ставится ровно этот коммит (SHA — из вставленной вами команды).")
@@ -884,7 +889,9 @@ def _install_in(mode, sha, sums, repo, test, user, uhome, work, opt_dir, plist_d
     # Touch ID для sudo: вопрос — здесь, пока идёт установка; итог пишется в build-info.json (журнал установки) и в вывод
     pam_fd = open_trusted_dir(pam_dir) if not test else os.open(pam_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        touchid, line = offer_touchid(pam_fd, old_build_info(root_dir).get("touchid_sudo", ""), touchid_fingers(user, test), confirm)
+        # первая установка строкой лишнего не спрашивает: предложение — при первом обновлении
+        touchid, line = ("", "") if first else offer_touchid(
+            pam_fd, old_build_info(root_dir).get("touchid_sudo", ""), touchid_fingers(user, test), confirm)
     finally:
         os.close(pam_fd)
     if line:
@@ -942,9 +949,14 @@ def _install_in(mode, sha, sums, repo, test, user, uhome, work, opt_dir, plist_d
 
     print("== 6/6. Готово")
     print(f"   Установлено из коммита {sha}. CDHash хранителя: {new_cd}")
-    if mode != "update":
+    by_line = latest and mode == "install"   # get.sh сам продолжает: setup и приложение, советы ему не нужны
+    if by_line:
+        pass
+    elif mode != "update":
         print(f"   Дальше (вы, без sudo): {root_dir}/bin/tg-readd setup — агент, привязка записи или вход, проверка (в команде из сообщения это уже есть)")
-    if mode == "update" and new_cd and old_cd and old_cd == new_cd:   # пустой CDHash (сбой codesign) у любой стороны = «изменился»
+    if by_line:
+        pass
+    elif mode == "update" and new_cd and old_cd and old_cd == new_cd:   # пустой CDHash (сбой codesign) у любой стороны = «изменился»
         print("   Хранитель не менялся (тот же CDHash): запись в Связке остаётся доверенной ему, lock-key не нужен.")
         if was_loaded:
             r = bootstrap_agent(f"gui/{user.pw_uid}", LABEL, plist_path)
@@ -958,8 +970,10 @@ def _install_in(mode, sha, sums, repo, test, user, uhome, work, opt_dir, plist_d
         print("   Окон про ключ в нормальной работе нет; любое окно, кроме запроса пароля «Вход» от самой команды setup, — «Отказать».")
     if not test:
         r = bootstrap_agent(f"gui/{user.pw_uid}", CHECK_LABEL, plist_dir + "/" + CHECK_LABEL + ".plist")
-        print("   Новую версию система проверяет раз в 4 часа; о ней скажет приложение tg-read в строке меню (есть terminal-notifier — ещё и уведомление)."
+        print("   Новую версию система проверяет раз в 4 часа; о ней скажет приложение TG-Read в строке меню (есть terminal-notifier — ещё и уведомление)."
               if r.returncode == 0 else f"   Напоминание о новой версии не запустилось ({r.stderr.strip()[:120]}); заработает после входа.")
+    if by_line:
+        return 0
     print(f"   Проверка: {root_dir}/bin/tg-readd status")
     print("   Следующее обновление — по уведомлению «Обновление tg-read готово» или одной строкой:")
     print(f"   {root_dir}/bin/tg-readd-update {LATEST}")

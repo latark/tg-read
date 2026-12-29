@@ -3566,6 +3566,10 @@ class KeyStub:
         return tgd.parse_key(self.text) if self.text else None
 
 
+opened = []
+tgd.open_telegram_site = lambda: opened.append(1)   # настоящая открыла бы браузер
+
+
 def run_login(fake, answers, api_id="12345", keys=None, account=None):
     keys = keys or KeyStub()
     saved = (builtins.input, tgd.getpass.getpass, tgd.make_login_client, sys.stdin)
@@ -3603,7 +3607,7 @@ for name, (fake, answers, expect) in cases.items():
     result = run_login(fake, answers, keys=keys)
     check(f"вход: {name} — понятный текст, соединение закрыто, в Связку ничего не записано",
           isinstance(result, str) and expect in result and fake.disconnected and keys.text is None)
-result = run_login(SignInTG(), [], api_id="12³")
+result = run_login(SignInTG(), ["12³", "x"], api_id="12³")
 check("вход: api_id не из цифр ASCII — подсказка до подключения", isinstance(result, str) and "число" in result)
 result = run_login(SignInTG(), [], account="Work")
 check("вход: имя аккаунта не по правилу — отказ до Связки", isinstance(result, str) and "латиница" in result)
@@ -3613,6 +3617,13 @@ keys = KeyStub()
 result = run_login(fake, phone_ok + ["1"], keys=keys)
 check("первый вход: api_id и api_hash спрошены, запись v2 с аккаунтом «main» и id пользователя, соединение закрыто",
       result is None and keys.text == "v2:12345:hash:main.1.SESSION" and fake.disconnected and keys.log == ["write"])
+
+opened.clear()
+keys_typo = KeyStub()
+result = run_login(SignInTG(codes=[me]), ["777", *phone_ok, "1"], api_id="12³", keys=keys_typo)
+check("первый вход: опечатка в api_id — ещё попытка; сайт Telegram открыт один раз",
+      result is None and keys_typo.text == "v2:777:hash:main.1.SESSION" and opened == [1])
+opened.clear()
 
 # запись есть: api_id и api_hash не спрашиваются
 keys = KeyStub("v2:12345:hash:main.1.OLD", alive=True)
@@ -3888,6 +3899,32 @@ try:
         code = exit_code(lambda: asyncio.run(tgd.sign_in_qr(fake)))
     check(f"sign_in_qr: {tgd.QR_ROUNDS} кодов не отсканировали — отказ, после последнего ещё одна проверка",
           isinstance(code, str) and "login --qr" in code and len(fake.requests) == tgd.QR_ROUNDS + 1)
+    fake = QrTG([qr_token(), qr_token()])
+
+    async def _enter(seconds):
+        return True
+
+    async def _by_phone(client):
+        return client is fake and "по номеру"
+
+    _saved_phone, tgd.qr_sleep, tgd.sign_in_interactive = tgd.sign_in_interactive, _enter, _by_phone
+    with contextlib.redirect_stdout(io.StringIO()) as qr_out:
+        got = asyncio.run(tgd.sign_in_qr(fake))
+    fake = QrTG([qr_token(), qr_ok_answer])
+    with contextlib.redirect_stdout(io.StringIO()):
+        _scanned = asyncio.run(tgd.sign_in_qr(fake))
+    check("sign_in_qr: Enter уже после сканирования — вход завершается, номер не спрашивается", _scanned is qr_user)
+    tgd.qr_sleep, tgd.sign_in_interactive = fake_qr_sleep, _saved_phone
+    check("sign_in_qr: Enter под кодом — вход по номеру, подсказка на экране", got == "по номеру" and "нажмите Enter" in qr_out.getvalue())
+    _r, _w = os.pipe()
+    _saved_in, sys.stdin = sys.stdin, os.fdopen(_r)
+    _quiet = asyncio.run(saved_qr(0.3))
+    os.write(_w, b"\n")
+    _pressed = asyncio.run(saved_qr(5))
+    sys.stdin.close()
+    sys.stdin = _saved_in
+    os.close(_w)
+    check("qr_sleep: без нажатия ждёт срок кода, Enter прерывает ожидание", _quiet is False and _pressed is True)
     fake = QrTG([types.auth.LoginTokenSuccess(types.auth.AuthorizationSignUpRequired())])
     code = exit_code(lambda: asyncio.run(tgd.sign_in_qr(fake)))
     check("sign_in_qr: «нужна регистрация» — отказ", isinstance(code, str) and "регистрация" in code)
@@ -4927,8 +4964,16 @@ try:
         _asked.clear()
         with contextlib.redirect_stdout(io.StringIO()):
             _firsts.append((_stop_text(inst_mod.install, "install", "--latest", "", "", tempfile.mkdtemp(dir=WORK_TMP), None)[:23], len(_asked)))
-    check("install --latest: первая установка — без сверки истории, но с вопросом; поверх прежней история сверяется",
-          _firsts == [("дошло до сверки манифес", 1), ("дошло до сверки манифес", 1), ("история main переписана", 0)])
+    check("install --latest: первая установка — без сверки истории и без вопроса; поверх прежней история сверяется и вопрос остаётся",
+          _firsts == [("дошло до сверки манифес", 0), ("дошло до сверки манифес", 1), ("история main переписана", 0)])
+    _broken = tempfile.mkdtemp(dir=WORK_TMP)
+    inst_mod.installed_commit = lambda root_dir: ""
+    inst_mod.resolve_latest = lambda user, test: os.makedirs(_broken + "/opt/tg-readd") or (lat_sha2, "a" * 64)   # след прежней установки без сведений о коммите
+    _asked.clear()
+    inst_mod.confirm = _fake_confirm(False)
+    with contextlib.redirect_stdout(io.StringIO()):
+        why = _stop_text(inst_mod.install, "install", "--latest", "", "", _broken, None)
+    check("install --latest: папка установки есть, а коммит неизвестен — это не первая установка, вопрос остаётся", why == "отменено" and len(_asked) == 1)
     why, asked, _ = _latest_why(lat_sha2, lat_sha2)
     check("--latest: нового выпуска нет (тот же коммит) — проходит к вопросу", why == "дошло до сверки манифеста" and asked == 1)
     check("--latest: проверка истории — до показа изменённых файлов и вопроса «y»",
@@ -4942,10 +4987,17 @@ finally:
 _get = (ROOT / "install" / "get.sh").read_text(encoding="utf-8")
 check("get.sh: под root — только install.py, взятый с GitHub в память, с --latest, в чистом окружении и без запоминания пароля; тело — в функции (обрыв загрузки ничего не выполнит)",
       _get.count("/usr/bin/sudo") == _get.count("/usr/bin/sudo -k ") == 1 and 'curl -q --proto \'=https\' --tlsv1.2 -fsSL "$url/releases/download/$tag/install.py"' in _get and '-I -c "$installer" install --latest' in _get and "/usr/bin/env -i" in _get
-      and '/usr/bin/env -i HOME="$HOME" TERM="$TERM" /bin/bash -c "$(/usr/bin/env -i /usr/bin/curl -qfsSL ' in _get
       and _get.splitlines()[3].removeprefix("#   ") in (ROOT / "README.md").read_text(encoding="utf-8")
       and _get.rstrip().endswith('main "$@"') and _sp.run(["/bin/bash", "-n", str(ROOT / "install" / "get.sh")]).returncode == 0
       and _sp.run(["/bin/bash", str(ROOT / "install" / "get.sh")], capture_output=True, stdin=_sp.DEVNULL).returncode != 0)
+
+
+_long = '/usr/bin/env -i HOME="$HOME" TERM="$TERM" /bin/bash -c "$(/usr/bin/env -i /usr/bin/curl -qfsSL https://github.com/latark/tg-read/releases/latest/download/get.sh)"'
+check("README: есть и короткая строка (из шапки get.sh), и строка для чистого окна", _long in (ROOT / "README.md").read_text(encoding="utf-8"))
+_clean = _get.split("main() {\n")[1].split("  export PATH")[0]
+_ran = _sp.run(["/bin/bash", "-c", "main() {\n" + _clean + '  printf "%s|%s|%s" "$0" "${EVIL:-нет}" "$HOME"\n}\nmain "$@"'], capture_output=True, text=True,
+               env={"EVIL": "1", "HOME": "/h", "PATH": "/usr/bin:/bin"})
+check("get.sh: короткая строка сначала запускает скрипт заново в чистом окружении — один раз", _ran.stdout == "tg-read-clean|нет|/h")
 
 
 def _app(folder, bundle):
@@ -5073,7 +5125,7 @@ check("install.py: ставит update_check.py, профиль и plist нап�
       and 'place_plist(plistfd, CHECK_LABEL + ".plist"' in inst and inst.count("for lb in (LABEL, CHECK_LABEL):") == 2
       and 'for name in (LABEL + ".plist", CHECK_LABEL + ".plist"):' in inst and "install/update_check.py" in inst_mod.PYTHON_MODULE_FILES)
 check("install.py: проверка, установка и вопрос «y» для --latest не тронуты (вопрос Touch ID — отдельный, после показа коммита)",
-      inst.index('confirm("   Ставить этот выпуск') < inst.index("touchid, line = offer_touchid(pam_fd") < inst.index('"== 5/6.'))
+      inst.index('confirm("   Ставить этот выпуск') < inst.index("touchid, line = (\"\", \"\") if first else offer_touchid(") < inst.index('"== 5/6.'))
 
 _apple_tpl = ("# sudo_local: local config file which survives system update and is included for sudo\n"
               "# uncomment following line to enable Touch ID for sudo\n#auth       sufficient     pam_tid.so\n")
@@ -5711,11 +5763,11 @@ check("login без имени: из нескольких аккаунтов в�
 # setup: одна команда после установки — activate, затем lock-key (запись есть) или login (записи нет), без вопросов
 steps = []
 sv = {n: getattr(tgd, n) for n in ("cmd_activate", "kc_exists", "run_lock_key", "cmd_login", "cmd_kickstart", "cmd_status", "launchctl")}
-tgd.cmd_activate = lambda a: steps.append("activate") or 0
+tgd.cmd_activate = lambda a, hint=True: steps.append("activate") or 0
 tgd.run_lock_key = lambda a: steps.append("lock-key") or 0
 
 
-_qr, _setup_input, _setup_answer = [], builtins.input, [""]
+_qr, _setup_input = [], builtins.input
 
 
 async def _fake_login(a):
@@ -5723,7 +5775,7 @@ async def _fake_login(a):
     _qr.append(a.qr)
 
 
-builtins.input = lambda *a: _setup_answer[0]
+builtins.input = lambda *a: (_ for _ in ()).throw(AssertionError("setup ничего не спрашивает"))
 
 
 tgd.cmd_login = _fake_login
@@ -5745,11 +5797,7 @@ with contextlib.redirect_stdout(io.StringIO()):
     code = tgd.cmd_setup(None)
 check("setup: записи нет — activate, login, kickstart, status (без lock-key)",
       code == 0 and steps == ["activate", "login", "kickstart", "status"])
-_setup_answer[0] = "Н"
-with contextlib.redirect_stdout(io.StringIO()):
-    tgd.cmd_setup(None)
-_setup_answer[0] = ""
-check("setup: первый вход по умолчанию — по QR-коду, «н» — по номеру", _qr == [True, False])
+check("setup: первый вход — сразу по QR-коду, без вопроса", _qr == [True])
 steps.clear()
 tgd.cmd_kickstart = lambda a: steps.append("kickstart") or 3
 buf = io.StringIO()
@@ -5784,6 +5832,30 @@ tgd.cmd_kickstart = lambda a: steps.append("kickstart") or 0
 with contextlib.redirect_stdout(io.StringIO()):
     code = tgd.cmd_setup(None)
 check("setup: прежний процесс не остановился — итог «не поднялся», kickstart не засчитывается", code == 1 and "kickstart" not in steps)
+# конец setup: связь ещё не поднялась — ждём, а не пугаем «нет связи»; есть беда — полный status
+_net = {"account": "Имя", "access": "read", "network": "нет связи"}
+_good = {"account": "Имя", "access": "read", "network": None}
+
+
+def _ready(replies, seconds=5):
+    left, saved_rq, saved_notes = list(replies), tgd.request_socket, tgd.install_notes
+
+    async def rq(op, **kw):
+        return {"status": left.pop(0) if len(left) > 1 else left[0]} if left[0] else None
+
+    tgd.request_socket, tgd.install_notes = rq, list
+    steps.clear()
+    try:
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            tgd.show_ready(None, seconds)
+    finally:
+        tgd.request_socket, tgd.install_notes = saved_rq, saved_notes
+    return out.getvalue(), list(steps)
+
+
+check("setup: сначала связи нет, потом есть — одна строка без «Нет связи»", (r := _ready([_net, _good]))[1] == [] and "Связь с Telegram есть. Аккаунты: Имя" in r[0] and "Нет связи" not in r[0])
+check("setup: связь не поднялась, вход не принят, ответа нет — полный status",
+      [_ready(x, 0)[1] for x in ([_net], [{**_good, "auth_lost": "REVOKED"}], [None])] == [["status"]] * 3)
 for n, v in sv.items():
     setattr(tgd, n, v)
 builtins.input = _setup_input
