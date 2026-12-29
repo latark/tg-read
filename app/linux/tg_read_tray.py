@@ -63,7 +63,7 @@ ACTIONS = {
     "delete": ("Удаляет сообщения", "Удаление"), "pin": ("Закрепляет сообщение", "Закрепление"),
     "unpin": ("Открепляет сообщение", "Открепление"), "group": ("Меняет группу", "Изменение группы"),
 }
-ACCESS = {"read": "только чтение", "write": "чтение и сообщения", "full": "полный доступ"}
+ACCESS = {"read": "только чтение", "write": "чтение и запись", "full": "полный доступ"}
 
 
 def read_json(path):
@@ -210,8 +210,6 @@ def icon(state, working):
 ASSISTANTS = (
     ("Claude Desktop", "Настройки → Для разработчиков → Изменить конфигурацию"),
     ("Codex и ChatGPT", "Файл ~/.codex/config.toml"),
-    ("Cursor", "Файл ~/.cursor/mcp.json"),
-    ("VS Code", "Команда «MCP: Open User Configuration»"),
 )
 
 
@@ -227,8 +225,7 @@ def config(name, uv, server=SERVER):
     if name == "Codex и ChatGPT":  # строка JSON — годная строка TOML
         quoted = [json.dumps(v, ensure_ascii=False) for v in (uv, args)]
         return f"[mcp_servers.tg-read]\ncommand = {quoted[0]}\nargs = {quoted[1]}\ntool_timeout_sec = 300\n"
-    data = {"servers": {"tg-read": {"type": "stdio", **entry}}} if name == "VS Code" else {"mcpServers": {"tg-read": entry}}
-    return json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    return json.dumps({"mcpServers": {"tg-read": entry}}, ensure_ascii=False, indent=2) + "\n"
 
 
 # --- Окно терминала ----------------------------------------------------------------------------------------------------------------

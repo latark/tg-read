@@ -2,7 +2,7 @@ import SwiftUI
 import TgReadKit
 
 struct MainWindow: View {
-    @Bindable var model: AppModel
+    let model: AppModel
 
     var body: some View {
         Form {
@@ -12,9 +12,6 @@ struct MainWindow: View {
             if model.snapshot.status != nil || model.changing != nil { access }
             models
             recent
-            Section {
-                DisclosureGroup("Другие программы") { others }
-            }
             Section {
                 Toggle(
                     "Открывать при входе в систему",
@@ -61,28 +58,47 @@ struct MainWindow: View {
         }
     }
 
+    /// Вкладки только показывают, что входит в режим. Меняет его отдельная кнопка.
     private var access: some View {
         let canSwitch = model.snapshot.status?.canSwitchAccess ?? false
-        return Section("Доступ ассистентов") {
+        let (viewed, current) = (model.viewed ?? model.access, model.access)
+        return Section {
+            Picker("Режим", selection: Binding(get: { viewed }, set: { model.look(at: $0) })) {
+                ForEach(AccessMode.allCases) { Text(Words.access($0)).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .disabled(model.changing != nil)
             VStack(alignment: .leading, spacing: 10) {
-                Picker("Доступ ассистентов", selection: Binding(get: { model.access }, set: { model.setAccess($0) })) {
-                    ForEach(AccessMode.allCases) { Text(Words.access($0).title).tag($0) }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .disabled(model.changing != nil || !canSwitch)
-                HStack(alignment: .firstTextBaseline) {
-                    Text(Words.access(model.access).hint + (model.changing == nil ? "" : " " + Words.accessChanging))
-                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                ForEach(Words.abilities) { AbilityRow(ability: $0, allowed: $0.allowed(in: viewed)) }
+            }
+            .padding(.vertical, 2)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text(
+                        model.changing == nil
+                            ? Words.accessState(viewed: viewed, current: current, canSwitch: canSwitch)
+                            : Words.accessChanging
+                    )
+                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 12)
-                    if model.changing != nil { ProgressView().controlSize(.small).accessibilityLabel("Меняется") }
+                    if model.changing != nil {
+                        ProgressView().controlSize(.small).accessibilityLabel("Меняется")
+                    } else if viewed != current, canSwitch {
+                        Button("Включить…") { model.setAccess(viewed) }
+                    }
                 }
                 if let notice = model.accessNotice { Text(notice).foregroundStyle(.red) }
             }
             if model.snapshot.status != nil, !canSwitch {
                 LabeledContent(Words.accessOld) { Link("Как обновить", destination: Self.readme) }
             }
+        } header: {
+            Text("Доступ ассистентов")
+        } footer: {
+            Note(Words.never)
         }
+        .onDisappear { model.viewed = nil }
     }
 
     private static let readme = URL(string: "https://github.com/latark/tg-read#readme")!
@@ -155,24 +171,6 @@ struct MainWindow: View {
             Note("Прочитанные сообщения попадут в модель, которая их читает.")
         }
     }
-
-    @ViewBuilder private var others: some View {
-        Picker("Программа", selection: $model.assistant) {
-            ForEach(Assistant.allCases) { Text($0.rawValue).tag($0) }
-        }
-        if model.uv == nil {
-            Text("Сначала установите uv: brew install uv").foregroundStyle(.secondary)
-        } else {
-            LabeledContent {
-                Button(model.copied == model.assistant ? "Скопировано" : "Скопировать") {
-                    model.copy(model.assistant)
-                }
-            } label: {
-                Text("Настройка подключения")
-                Text("Куда вставить: \(model.assistant.place)")
-            }
-        }
-    }
 }
 
 /// Пояснение под разделом.
@@ -181,7 +179,8 @@ struct Note: View {
     init(_ text: String) { self.text = text }
 
     var body: some View {
-        Text(text).font(.footnote).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
+        Text(text).font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -240,6 +239,24 @@ struct AccountRow: View {
     }
 
     private var color: Color { account.authLost != nil ? .red : account.online == false ? .orange : .green }
+}
+
+struct AbilityRow: View {
+    let ability: Ability
+    let allowed: Bool
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Image(systemName: allowed ? "checkmark.circle.fill" : "xmark.circle")
+                .foregroundStyle(allowed ? Color.green : .secondary).accessibilityLabel(allowed ? "Можно" : "Нельзя")
+            VStack(alignment: .leading, spacing: 2) {
+                Text(ability.title).foregroundStyle(allowed ? .primary : .secondary)
+                if allowed, let note = ability.note { Text(note).font(.callout).foregroundStyle(.secondary) }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .accessibilityElement(children: .combine)
+    }
 }
 
 struct ModelRow: View {

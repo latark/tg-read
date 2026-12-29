@@ -19,11 +19,11 @@
             let recent = [
                 Reading(pid: 1, cmd: "search", by: "Codex", started: t - 400, ended: t - 390, ok: true),
                 Reading(
-                    pid: 2, cmd: "history", chat: "Дача", by: "Claude Desktop", started: t - 7300, ended: t - 7200,
+                    pid: 2, cmd: "history", chat: "Дача", by: "Claude", started: t - 7300, ended: t - 7200,
                     ok: false),
                 Reading(pid: 3, cmd: "unread", started: t - 90000, ended: t - 89990, ok: true),
             ]
-            let reading = Reading(pid: 4, cmd: "history", chat: "Соседи по дому", by: "Claude Desktop", started: t - 5)
+            let reading = Reading(pid: 4, cmd: "history", chat: "Соседи по дому", by: "Claude", started: t - 5)
             let accounts = """
                 [{"name":"main","account":"Анна","username":"anna_example","default":true,"online":true},
                 {"name":"work","account":"Анна","username":"anna_work","default":false,"online":false},
@@ -40,6 +40,8 @@
             let status = service("read")
             let scenes: [(String, Snapshot, Activity)] = [
                 ("ready", Snapshot(health: .ready, status: status), Activity(now: [reading], recent: recent)),
+                ("look-write", Snapshot(health: .ready, status: status), Activity(recent: recent)),
+                ("look-full", Snapshot(health: .ready, status: status), Activity(recent: recent)),
                 ("write", Snapshot(health: .ready, status: service("write")), Activity(recent: recent)),
                 ("full", Snapshot(health: .ready, status: service("full")), Activity(recent: recent)),
                 (
@@ -48,6 +50,7 @@
                         health: .ready, status: try? JSONDecoder().decode(ServiceStatus.self, from: Data(old.utf8))),
                     Activity(recent: recent)
                 ),
+                ("restarting", Snapshot(health: .connecting), Activity(recent: recent)),
                 ("first", Snapshot(health: .neverStarted), Activity()),
                 ("gave-up", Snapshot(health: .gaveUp), Activity(recent: recent)),
                 ("logged-out", Snapshot(health: .loggedOut), Activity(recent: recent)),
@@ -55,7 +58,8 @@
             ]
             let model = AppModel.shared
             let models = [
-                Model(id: .claude, state: .connected), Model(id: .codex, state: .available),
+                Model(id: .claude, state: .connected), Model(id: .desktop, state: .available),
+                Model(id: .codex, state: .available),
                 Model(id: .antigravity, state: .available),
                 Model(
                     id: .gemini, state: .conflict,
@@ -75,9 +79,10 @@
                         ? noGemini + [Model(id: .antigravity, state: .missing), Model(id: .kimi, state: .missing)]
                         : models
                     model.updateReady = name == "offline"
-                    model.changing = name == "full" && !dark ? .full : nil
+                    model.viewed = name == "look-write" ? .write : name == "look-full" ? .full : nil
+                    model.changing = name == "restarting" || (name == "full" && !dark) ? .full : nil
                     model.accessNotice = name == "write" && !dark ? Words.accessFailed : nil
-                    let size = NSRect(x: -20000, y: -20000, width: 560, height: 1240)
+                    let size = NSRect(x: -20000, y: -20000, width: 560, height: 1500)
                     let window = NSWindow(contentRect: size, styleMask: [.titled], backing: .buffered, defer: false)
                     let host = NSHostingView(
                         rootView: MainWindow(model: model).background(Color(nsColor: .windowBackgroundColor)))

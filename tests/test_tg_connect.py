@@ -34,7 +34,8 @@ def check(name, ok):
 
 def absent(name):
     """Программы нет в общих папках этого компьютера: их tg_connect.py смотрит всегда."""
-    return not any(os.path.exists(f"{p}/{name}") for p in ("/opt/homebrew/bin", "/usr/local/bin"))
+    app = {"desktop": "Claude.app", "codex": "ChatGPT.app"}.get(name)
+    return not any(os.path.exists(f"{p}/{name}") for p in ("/opt/homebrew/bin", "/usr/local/bin")) and not (app and os.path.exists(f"/Applications/{app}"))
 
 
 # Поддельные codex, agy и gemini: правят настройки в HOME, как настоящие, и пишут свои аргументы в журнал
@@ -109,6 +110,11 @@ class Mac:
                 put(nvm / "v9.1.0/bin/codex", "#!/bin/sh\nexit 9\n", 0o755)  # прежняя версия node
                 put(nvm / "v22.3.0/bin/codex", "#!/usr/bin/env node\n", 0o755)
                 put(nvm / "v22.3.0/bin/node", f'#!/bin/sh\nshift\nexec "{sys.executable}" "{WORK}/fake.py" codex "$@"\n', 0o755)
+            elif t == "desktop":
+                (self.home / "Applications/Claude.app").mkdir(parents=True)
+            elif t == "chatgpt":  # Codex только внутри приложения
+                put(self.home / "Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
+                    f'#!/bin/sh\nexec "{sys.executable}" "{WORK}/fake.py" codex "$@"\n', 0o755)
             else:
                 put(self.home / ".local/bin" / t, f'#!/bin/sh\nexec "{sys.executable}" "{WORK}/fake.py" {t} "$@"\n', 0o755)
 
@@ -132,8 +138,8 @@ class Mac:
 # --- что установлено ---
 m = Mac()
 rows = json.loads(m.run("list", "--json")[1])["models"]
-check("список — всегда все программы, в своём порядке", [r["id"] for r in rows] == ["claude", "codex", "antigravity", "gemini", "kimi"])
-for name in ("claude", "codex", "antigravity", "gemini", "kimi"):
+check("список — всегда все программы, в своём порядке", [r["id"] for r in rows] == ["claude", "desktop", "codex", "antigravity", "gemini", "kimi"])
+for name in ("claude", "desktop", "codex", "antigravity", "gemini", "kimi"):
     if absent({"antigravity": "agy"}.get(name, name)):
         check(f"{name} не установлен — «missing», подключить нельзя: код 1", m.state(name) == "missing" and m.run("add", name)[0] == 1)
 m = Mac("claude")
@@ -278,6 +284,24 @@ check("Kimi: записать нельзя — код 1, следов нет", c
 m = Mac("kimi")
 (m.home / ".kimi").mkdir()
 check("прежний kimi-cli с тем же именем команды — не Kimi Code", m.state("kimi") == "missing")
+
+# --- приложения Claude и ChatGPT ---
+m = Mac("desktop")
+config = m.home / "Library/Application Support/Claude/claude_desktop_config.json"
+check("приложение Claude: отключать нечего — файл не создаём", m.run("remove", "desktop")[0] == 0 and not config.exists())
+code, out, _ = m.run("add", "desktop")
+check("приложение Claude: файла не было — создан с правами 600, сказано перезапустить", code == 0 and "⌘Q" in out and config.stat().st_mode & 0o777 == 0o600
+      and json.loads(config.read_text()) == {"mcpServers": {"tg-read": {"command": m.uv, "args": m.server()}}} and m.state("desktop") == "connected")
+theirs = {"mcpServers": {"other": {"command": "x"}}, "preferences": {"тема": "тёмная"}}
+put(config, json.dumps(theirs))
+check("приложение Claude: чужие серверы и настройки целы", m.run("add", "desktop")[0] == 0 and json.loads(config.read_text())["preferences"] == theirs["preferences"]
+      and m.run("remove", "desktop")[0] == 0 and json.loads(config.read_text()) == theirs)
+put(config, "{битый")
+check("приложение Claude: непонятный файл не трогаем", m.run("add", "desktop")[0] == 1 and config.read_text() == "{битый")
+if absent("codex"):
+    m = Mac("chatgpt")
+    check("ChatGPT без Codex в терминале: подключает его внутренний Codex", m.run("add", "codex")[0] == 0 and m.state("codex") == "connected"
+          and m.run("remove", "codex")[0] == 0 and m.state("codex") == "available")
 
 # --- общее ---
 m = Mac("kimi", "claude", root=copy(WORK / "AppTranslocation/X/client"))

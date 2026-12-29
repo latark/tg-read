@@ -7109,7 +7109,7 @@ ac.write_mode(apath, "write")
 out = io.StringIO()
 with contextlib.redirect_stdout(out):
     code = tgd.cmd_access(argparse.Namespace(mode=None, confirmed=False))
-check("access без терминала: показывает режим и что значит каждый, ничего не спрашивает", code == 0 and "чтение и сообщения (write)" in out.getvalue()
+check("access без терминала: показывает режим и что значит каждый, ничего не спрашивает", code == 0 and "чтение и запись (write)" in out.getvalue()
       and all(ac.MODE_NAMES[m] in out.getvalue() for m in ac.MODES) and "только человек" in out.getvalue())
 check("status: файл сменили, а процесс работает по-старому — сказано", "уже write" in tgd.access_line("read") and "уже" not in tgd.access_line("write")
       and "только чтение" in tgd.access_line(None))

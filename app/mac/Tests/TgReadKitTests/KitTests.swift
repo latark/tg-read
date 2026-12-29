@@ -64,9 +64,22 @@ private func status(_ json: String) throws -> ServiceStatus {
     #expect(try status(#"{"started":1}"#).access == nil)
     #expect(AccessMode(service: nil) == .read)
     #expect(AccessMode(service: "admin") == .read)
-    #expect(AccessMode.allCases.map { Words.access($0).title } == ["Чтение", "Сообщения", "Полный доступ"])
+    #expect(AccessMode.allCases.map { Words.access($0) } == ["Чтение", "Чтение и запись", "Полный доступ"])
     #expect(try !status(#"{"started":1,"access":"read"}"#).canSwitchAccess)  // служба прежней версии
     #expect(try status(#"{"started":1,"telethon":"1.46.0"}"#).canSwitchAccess)
+}
+
+@Test func abilities() {
+    func allowed(_ mode: AccessMode) -> Int { Words.abilities.count { $0.allowed(in: mode) } }
+    #expect(AccessMode.allCases.map(allowed) == [1, 4, 6])
+    // каждое действие подтверждает человек
+    #expect(Words.abilities.filter { $0.from == .full }.allSatisfy { $0.note != nil })
+    #expect(Words.accessState(viewed: .read, current: .read, canSwitch: true) == "Этот режим включён.")
+    // без вопроса — только «прочитано»
+    #expect(
+        Words.abilities.filter { $0.from == .write && $0.note == nil }.map(\.title) == ["Отмечать чаты прочитанными"])
+    #expect(Words.accessState(viewed: .full, current: .read, canSwitch: true).contains("«Чтение». Для смены"))
+    #expect(Words.accessState(viewed: .full, current: .read, canSwitch: false) == "Сейчас включён режим «Чтение».")
 }
 
 @Test func accessScript() {
@@ -77,7 +90,7 @@ private func status(_ json: String) throws -> ServiceStatus {
         #expect(mode.script.hasSuffix("\" with administrator privileges"))
         #expect(mode.script.filter { $0 == "\"" }.count == 4)  // кавычка в тексте оборвала бы строку AppleScript
         #expect(!mode.script.contains("\\"))
-        #expect(mode.script.contains(word) && mode.script.contains("«\(Words.access(mode).title)»"))
+        #expect(mode.script.contains(word) && mode.script.contains("«\(Words.access(mode))»"))
     }
     #expect(AccessMode.outcome(code: 0, errors: "") == .saved)
     #expect(AccessMode.outcome(code: 1, errors: "0:9: execution error: User canceled. (-128)") == .cancelled)
@@ -112,8 +125,13 @@ private func status(_ json: String) throws -> ServiceStatus {
         """#
     let list = try #require(Model.list(Data(json.utf8)))
     #expect(list.map(\.id) == [.codex, .kimi, .claude])
-    #expect(Words.modelHint(list[0], justConnected: true) == "Codex. Откройте новый сеанс.")
-    #expect(Words.modelHint(list[0], justConnected: false) == "Codex")
+    #expect(
+        Words.modelHint(list[0], justConnected: true)
+            == "Приложение ChatGPT и Codex. Перезапустите ChatGPT, а в терминале откройте новый сеанс.")
+    #expect(Words.modelHint(list[0], justConnected: false) == "Приложение ChatGPT и Codex")
+    let desktop =
+        #"{"models":[{"id":"desktop","state":"missing","note":""},{"id":"codex","state":"missing","note":""}]}"#
+    #expect(Model.list(Data(desktop.utf8))?.map(\.id) == [.codex])
     #expect(Words.modelHint(list[1], justConnected: false) == "Kimi Code. Занято.")
     #expect(Model.list(Data("сбой".utf8)) == nil)
 }
@@ -200,22 +218,4 @@ private func status(_ json: String) throws -> ServiceStatus {
         try Data(check.utf8).write(to: dir.appending(path: "update-check.json"))
         #expect(Service.updateReady(p) == expected)
     }
-}
-
-@Test func assistantConfigs() throws {
-    let (uv, server) = ("/a b/uv", "/Applications/tg-read.app/x \"y\".py")
-    for a in [Assistant.claude, .cursor, .vscode] {
-        let root = try #require(
-            JSONSerialization.jsonObject(with: Data(a.config(uv: uv, server: server).utf8))
-                as? [String: [String: [String: Any]]])
-        let entry = try #require(root[a == .vscode ? "servers" : "mcpServers"]?["tg-read"])
-        #expect(entry["command"] as? String == uv)
-        let args = try #require(entry["args"] as? [String])
-        #expect(args.last == server)
-        #expect(args.contains("--no-config"))
-        #expect(args.drop { $0 != "--directory" }.dropFirst().first == "/Applications/tg-read.app")
-    }
-    let toml = Assistant.codex.config(uv: uv, server: server)
-    #expect(toml.contains("command = \"/a b/uv\""))
-    #expect(toml.contains(#"x \"y\".py"]"#))
 }

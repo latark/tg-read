@@ -9,13 +9,13 @@ final class AppModel {
 
     var snapshot = Snapshot(health: .connecting)
     var activity = Activity()
-    // Не @State в окне: в SDK macOS 27 это макрос из Xcode, а собирать надо и с одними Command Line Tools
-    var assistant = Assistant.claude
     var notice: String?
     var updateReady = false
     var starting = false
-    var copied: Assistant?
     var changing: AccessMode?
+    /// Режим, который человек рассматривает, ещё не включив; nil — тот, что включён.
+    // Не @State в окне: в SDK macOS 27 это макрос из Xcode, а собирать надо и с одними Command Line Tools
+    var viewed: AccessMode?
     var accessNotice: String?
     var models: [Model]?
     var modelsFailed = false
@@ -23,10 +23,7 @@ final class AppModel {
     var justConnected: Set<Model.ID> = []
     var modelNotice: String?
     var launchAtLogin = SMAppService.mainApp.status == .enabled
-    let uv = Assistant.findUV()
     let paths = Paths.standard
-    /// Клиент и MCP-сервер лежат внутри приложения.
-    let server = Bundle.main.resourceURL?.appending(path: "client/tg_read_mcp.py").path ?? ""
     let connector = Bundle.main.resourceURL?.appending(path: "client/tg_connect.py").path ?? ""
 
     private var watchers: [DispatchSourceFileSystemObject] = []
@@ -126,7 +123,13 @@ final class AppModel {
         }.value
     }
 
-    var access: AccessMode { changing ?? AccessMode(service: snapshot.status?.access) }
+    var access: AccessMode { AccessMode(service: snapshot.status?.access) }
+
+    /// Показать, что входит в режим. Сам режим не меняется.
+    func look(at mode: AccessMode) {
+        viewed = mode
+        accessNotice = nil
+    }
 
     /// Смена режима: согласие человека — пароль администратора в системном окне, режим записывает root. Отмена ничего не меняет.
     func setAccess(_ mode: AccessMode) {
@@ -143,6 +146,7 @@ final class AppModel {
             case .failed: accessNotice = Words.accessFailed
             }
             await refresh()
+            if viewed == access { viewed = nil }
             changing = nil
         }
     }
@@ -195,18 +199,6 @@ final class AppModel {
     func openLog() {
         NSWorkspace.shared.open(
             FileManager.default.homeDirectoryForCurrentUser.appending(path: "Library/Logs/tg-read/tg-readd.log"))
-    }
-
-    func copy(_ a: Assistant) {
-        guard let uv else { return }
-        // macOS открывает скачанное приложение из временной копии, пока его не перенесли: такой путь скоро пропадёт
-        guard !server.contains("/AppTranslocation/") else {
-            notice = "Сначала перенесите TG-Read в папку «Программы» и откройте оттуда."
-            return
-        }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(a.config(uv: uv, server: server), forType: .string)
-        copied = a
     }
 
     func setLaunchAtLogin(_ on: Bool) {

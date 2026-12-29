@@ -1,14 +1,15 @@
 #!/usr/bin/python3 -I
-"""Подключить tg-read к программам в терминале: Claude Code, Codex, Antigravity CLI, Gemini CLI, Kimi Code. Зовёт и приложение TG-Read,
-и человек сам.
+"""Подключить tg-read к приложениям Claude и ChatGPT и к программам в терминале: Claude Code, Codex, Antigravity CLI, Gemini CLI, Kimi Code.
+Зовёт и приложение TG-Read, и человек сам.
 
   tg_connect.py list [--json]   что установлено и что уже подключено
-  tg_connect.py add ИМЯ         подключить: claude, codex, antigravity, gemini или kimi
+  tg_connect.py add ИМЯ         подключить: claude, desktop (приложение Claude), codex (он же ChatGPT), antigravity, gemini или kimi
   tg_connect.py remove ИМЯ      отключить
 
 Claude Code получает скилл и изолированного читателя (две ссылки в ~/.claude), остальные — MCP-сервер tg_read_mcp.py: читателя у них нет, а
 сырые выгрузки основной сессии читать нельзя. Codex, Antigravity CLI и Gemini CLI меняют свои настройки сами, их командой mcp; у Kimi Code
-такой команды нет, и файл правится здесь. Чужое под тем же именем не трогается никогда.
+и приложения Claude такой команды нет, и файл правится здесь. У ChatGPT и Codex настройки общие, а сам Codex лежит и внутри ChatGPT.
+Чужое под тем же именем не трогается никогда.
 
 Только стандартная библиотека Python 3.9 (/usr/bin/python3). К Telegram, службе и ключу отношения не имеет.
 """
@@ -28,9 +29,12 @@ HOME = os.path.expanduser("~")
 NAME = "tg-read"
 TIMEOUT_S = 300  # выгрузка большого чата идёт минуты
 RUN_LIMIT = 60
-MODELS = {"claude": "Claude Code", "codex": "Codex", "antigravity": "Antigravity CLI", "gemini": "Gemini CLI", "kimi": "Kimi Code"}
+MODELS = {"claude": "Claude Code", "desktop": "Приложение Claude", "codex": "ChatGPT и Codex", "antigravity": "Antigravity CLI",
+          "gemini": "Gemini CLI", "kimi": "Kimi Code"}
 STATES = {"connected": "подключён", "available": "не подключён", "conflict": "нужно ваше решение", "missing": "не установлен"}
+AFTER = {"desktop": "Закройте Claude полностью (⌘Q) и откройте снова.", "codex": "Перезапустите ChatGPT, а в терминале откройте новый сеанс."}
 PROGRAMS = {"antigravity": "agy"}  # у остальных команда зовётся так же, как здесь
+CODEX_INSIDE = "ChatGPT.app/Contents/Resources/codex-cli/bin/codex"  # терминальный Codex человек мог и не ставить
 LINKS = ("skills/telegram-read", "agents/tg-reader.md")
 
 
@@ -52,6 +56,12 @@ def places():
 def program(name):
     paths = (os.path.join(p, name) for p in places())
     return next((p for p in paths if os.path.isfile(p) and os.access(p, os.X_OK)), None)
+
+
+def application(inside):
+    """Приложение из общей или своей папки программ (или файл внутри него)."""
+    paths = (os.path.join(p, inside) for p in ("/Applications", os.path.join(HOME, "Applications")))
+    return next((p for p in paths if os.path.exists(p)), None)
 
 
 def run(tool, *args):
@@ -147,7 +157,10 @@ def json_state(path):
 
 def json_change(path, edit):
     data = json_config(path)
+    before = json.dumps(data)
     edit(data.setdefault("mcpServers", {}))
+    if not data["mcpServers"] and "mcpServers" not in json.loads(before):
+        return  # убирать нечего
     write(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
 
 
@@ -318,11 +331,35 @@ def kimi_remove(_tool):
     json_change(kimi_config(), lambda servers: servers.pop(NAME, None))
 
 
+# --- Приложение Claude -----------------------------------------------------------------------------------------
+
+
+def desktop_config():
+    return os.path.join(HOME, "Library", "Application Support", "Claude", "claude_desktop_config.json")
+
+
+def desktop_state():
+    return json_state(desktop_config())
+
+
+def desktop_add(_tool):
+    uv, args = server()
+    json_change(desktop_config(), lambda servers: servers.update({NAME: {"command": uv, "args": args}}))
+
+
+def desktop_remove(_tool):
+    json_change(desktop_config(), lambda servers: servers.pop(NAME, None))
+
+
 # --- Команды ---------------------------------------------------------------------------------------------------
 
 
 def find(name):
+    if name == "desktop":
+        return application("Claude.app")
     tool = program(PROGRAMS.get(name, name))
+    if name == "codex" and tool is None:
+        return application(CODEX_INSIDE)
     # Прежняя программа kimi-cli зовётся так же, а настройки у неё другие (~/.kimi)
     if name == "kimi" and tool and not os.path.isdir(folder("KIMI_CODE_HOME", ".kimi-code")) and os.path.isdir(os.path.join(HOME, ".kimi")):
         return None
@@ -353,7 +390,7 @@ def change(cmd, name):
             raise Fail("Сначала перенесите TG-Read в папку «Программы» и откройте оттуда.")
         globals()[f"{name}_add"](tool)
     elif cmd == "remove":
-        entry = name in ("claude", "kimi") or state == "connected"  # чужим командам удалять нечего — они ответили бы ошибкой
+        entry = name in ("claude", "desktop", "kimi") or state == "connected"  # чужим командам удалять нечего — они ответили бы ошибкой
         if entry:
             globals()[f"{name}_remove"](tool)
     state, note = state_of(name)
@@ -362,7 +399,7 @@ def change(cmd, name):
 
 
 def main():
-    p = argparse.ArgumentParser(description="Подключить tg-read к Claude Code, Codex, Antigravity CLI, Gemini CLI или Kimi Code.")
+    p = argparse.ArgumentParser(description="Подключить tg-read к Claude, ChatGPT, Codex, Antigravity CLI, Gemini CLI или Kimi Code.")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("list", help="что установлено и подключено").add_argument("--json", action="store_true")
     for cmd, text in (("add", "подключить"), ("remove", "отключить")):
@@ -381,7 +418,7 @@ def main():
     except Fail as e:
         print(e, file=sys.stderr)
         sys.exit(1)
-    print(f"{MODELS[args.name]}: " + ("подключён. Откройте новый сеанс." if args.cmd == "add" else "отключён."))
+    print(f"{MODELS[args.name]}: " + ("подключён. " + AFTER.get(args.name, "Откройте новый сеанс.") if args.cmd == "add" else "отключён."))
 
 
 if __name__ == "__main__":

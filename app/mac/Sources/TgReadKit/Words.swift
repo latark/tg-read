@@ -34,34 +34,50 @@ public enum Words {
         }
     }
 
-    /// Режим доступа: название вкладки и что разрешено ассистентам.
-    public static func access(_ mode: AccessMode) -> (title: String, hint: String) {
+    public static func access(_ mode: AccessMode) -> String {
         switch mode {
-        case .read: ("Чтение", "Отправить, удалить или отметить прочитанным ассистенты не могут.")
-        case .write:
-            (
-                "Сообщения",
-                "Ассистенты могут писать от вашего имени. Первое сообщение в новый чат подтверждаете вы."
-            )
-        case .full:
-            (
-                "Полный доступ",
-                "Ассистенты могут писать, удалять сообщения и управлять группами. Удаление и группы подтверждаете вы."
-            )
+        case .read: "Чтение"
+        case .write: "Чтение и запись"
+        case .full: "Полный доступ"
         }
+    }
+
+    /// Что могут ассистенты: с какого режима и что при этом подтверждает человек.
+    public static let abilities: [Ability] = [
+        Ability(.read, "Читать чаты, искать, скачивать вложения"),
+        Ability(
+            .write, "Писать от вашего имени, ставить реакции, сохранять черновики",
+            "Если вы в этот чат ещё не писали, понадобится ваше подтверждение."),
+        Ability(
+            .write, "Править ваши сообщения, а в каналах, где вы админ, — и чужие посты",
+            "Если вы в этот чат ещё не писали, понадобится ваше подтверждение."),
+        Ability(.write, "Отмечать чаты прочитанными"),
+        Ability(.full, "Удалять и закреплять сообщения", "Каждый раз — с вашим подтверждением."),
+        Ability(
+            .full, "Управлять группами и каналами: участники, админы, название, создание, вступление и выход",
+            "Каждый раз — с вашим подтверждением."),
+    ]
+
+    public static let never =
+        "Ни в одном режиме ассистенты не могут отправлять файлы, удалять чаты целиком, платить и видеть коды входа в Telegram."
+
+    public static func accessState(viewed: AccessMode, current: AccessMode, canSwitch: Bool) -> String {
+        if viewed == current { return "Этот режим включён." }
+        return "Сейчас включён режим «\(access(current))»."
+            + (canSwitch ? " Для смены нужен пароль администратора." : "")
     }
 
     /// Текст системного окна с паролем: какой режим включается и что это значит.
     public static func accessPrompt(_ mode: AccessMode) -> String {
         switch mode {
         case .read: "TG-Read включит режим «Чтение»: ассистенты смогут только читать чаты."
-        case .write: "TG-Read включит режим «Сообщения»: ассистенты смогут писать от вашего имени."
+        case .write: "TG-Read включит режим «Чтение и запись»: ассистенты смогут писать от вашего имени."
         case .full:
             "TG-Read включит режим «Полный доступ»: ассистенты смогут писать от вашего имени, удалять сообщения и управлять группами."
         }
     }
 
-    public static let accessChanging = "Текущее чтение прервётся."
+    public static let accessChanging = "Режим меняется, текущее чтение прервётся."
     public static let accessOld = "Чтобы менять доступ здесь, обновите службу."
     public static let accessFailed = "Доступ не изменился. Попробуйте ещё раз."
     public static let accessNotApplied = "Доступ сохранён, но служба не перезапустилась."
@@ -85,7 +101,8 @@ public enum Words {
     public static func model(_ id: Model.ID) -> (title: String, program: String) {
         switch id {
         case .claude: ("Claude", "Claude Code")
-        case .codex: ("GPT", "Codex")
+        case .desktop: ("Claude", "Приложение Claude")
+        case .codex: ("ChatGPT", "Приложение ChatGPT и Codex")
         case .antigravity: ("Gemini", "Antigravity CLI")
         case .gemini: ("Gemini", "Gemini CLI")
         case .kimi: ("Kimi", "Kimi Code")
@@ -96,7 +113,15 @@ public enum Words {
         if m.id == .antigravity, m.state == .missing { return "Antigravity CLI или Gemini CLI" }
         let program = model(m.id).program
         if m.state == .conflict { return m.note.isEmpty ? program : "\(program). \(m.note)" }
-        return m.state == .connected && justConnected ? "\(program). Откройте новый сеанс." : program
+        return m.state == .connected && justConnected ? "\(program). \(afterConnect(m.id))" : program
+    }
+
+    static func afterConnect(_ id: Model.ID) -> String {
+        switch id {
+        case .desktop: "Закройте Claude полностью (⌘Q) и откройте снова."
+        case .codex: "Перезапустите ChatGPT, а в терминале откройте новый сеанс."
+        default: "Откройте новый сеанс."
+        }
     }
 
     public static let modelsUnknown = "Не получилось узнать, какие программы установлены."

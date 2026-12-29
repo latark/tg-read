@@ -1,5 +1,22 @@
 import Foundation
 
+/// Одна возможность ассистентов и режим, с которого она есть.
+public struct Ability: Identifiable, Sendable {
+    public let from: AccessMode
+    public let title: String
+    public let note: String?
+    public var id: String { title }
+
+    init(_ from: AccessMode, _ title: String, _ note: String? = nil) {
+        (self.from, self.title, self.note) = (from, title, note)
+    }
+
+    public func allowed(in mode: AccessMode) -> Bool {
+        let order = AccessMode.allCases
+        return order.firstIndex(of: from)! <= order.firstIndex(of: mode)!
+    }
+}
+
 /// Режим доступа ассистентов. Хранится в файле root: сменить его без пароля администратора нельзя.
 public enum AccessMode: String, CaseIterable, Identifiable, Sendable {
     case read, write, full

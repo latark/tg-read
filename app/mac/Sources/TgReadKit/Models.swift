@@ -1,8 +1,8 @@
 import Foundation
 
-/// Модель и программа в терминале, через которую ею пользуются. Состояние сообщает tg_connect.py.
+/// Модель и программа, через которую ею пользуются. Состояние сообщает tg_connect.py.
 public struct Model: Decodable, Equatable, Identifiable, Sendable {
-    public enum ID: String, Decodable, CaseIterable, Sendable { case claude, codex, antigravity, gemini, kimi }
+    public enum ID: String, Decodable, CaseIterable, Sendable { case claude, desktop, codex, antigravity, gemini, kimi }
     public enum State: String, Decodable, Sendable { case connected, available, conflict, missing }
 
     public let id: ID
@@ -15,12 +15,14 @@ public struct Model: Decodable, Equatable, Identifiable, Sendable {
         self.note = note
     }
 
-    /// Ответ `tg_connect.py list --json`: установленные сверху. У Gemini две программы: показываем найденные, а если нет ни одной —
+    /// Ответ `tg_connect.py list --json`: установленные сверху. Приложения Claude нет — его строка не нужна:
+    /// Claude уже есть в списке. У Gemini две программы: показываем найденные, а если нет ни одной —
     /// одну строку на обе.
     public static func list(_ data: Data) -> [Model]? {
         struct Reply: Decodable { let models: [Model] }
         guard var all = try? JSONDecoder().decode(Reply.self, from: data).models else { return nil }
         let gemini = all.contains { $0.id == .gemini && $0.state != .missing }
+        all.removeAll { $0.state == .missing && $0.id == .desktop }
         all.removeAll { $0.state == .missing && ($0.id == .gemini || $0.id == .antigravity && gemini) }
         return all.filter { $0.state != .missing } + all.filter { $0.state == .missing }
     }

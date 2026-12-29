@@ -562,8 +562,7 @@ check("значок: нет папки activity — пусто", tray.readings(f
 odd = '/home/a "b"/tg_read_mcp.py'
 toml = tomllib.loads(tray.config("Codex и ChatGPT", "/u v", odd))["mcp_servers"]["tg-read"]
 check("настройка ассистента: годные JSON и TOML, путь с кавычками цел", toml["command"] == "/u v" and toml["args"][-1] == odd
-      and json.loads(tray.config("Cursor", "/uv", odd))["mcpServers"]["tg-read"]["args"][-1] == odd
-      and json.loads(tray.config("VS Code", "/uv", odd))["servers"]["tg-read"]["type"] == "stdio")
+      and json.loads(tray.config("Claude Desktop", "/uv", odd))["mcpServers"]["tg-read"]["args"][-1] == odd)
 check("настройка ассистента: uv не читает настройки чужой папки", "--no-config" in toml["args"]
       and toml["args"][toml["args"].index("--directory") + 1] == os.path.dirname(odd))
 have = lambda *names: (lambda n: "/usr/bin/" + n if n in names else None)  # noqa: E731

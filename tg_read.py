@@ -354,7 +354,7 @@ WRITE_COMMANDS = {
     "group leave": {"messages.DeleteChatUserRequest", "channels.LeaveChannelRequest"},
 }
 ACCESS_MODES = ("read", "write", "full")
-ACCESS_NAMES = {"read": "только чтение", "write": "чтение и сообщения", "full": "полный доступ"}
+ACCESS_NAMES = {"read": "только чтение", "write": "чтение и запись", "full": "полный доступ"}
 DELETE_MAX, PEOPLE_MAX = 5, 5  # за раз: человек подтверждает в окне и должен видеть всё (те же числа — в tg_access.py)
 REMOVE_SECONDS = 600  # group remove в супергруппе: запрет на этот срок; дальше человек может вернуться по приглашению
 ADMIN_RIGHTS = {"info": "change_info", "post": "post_messages", "edit": "edit_messages", "delete": "delete_messages", "ban": "ban_users",
@@ -909,7 +909,7 @@ def make_client(extra_allowed=(), once=False):
     return RemoteClient(
         StringSession(), 1, "-", extra_allowed=extra_allowed,  # api_id и api_hash клиенту не нужны и не известны
         device_model="tg-read (только чтение)", system_version="macOS",
-        app_version="1.3.0", lang_code="ru", system_lang_code="ru", receive_updates=False,
+        app_version="1.3.1", lang_code="ru", system_lang_code="ru", receive_updates=False,
         flood_sleep_threshold=0 if once else FLOOD_SLEEP, request_retries=0 if once else 5,
         raise_last_call_error=True,  # после исчерпанных повторов — ошибка Telegram (код в main), а не ValueError
     )
