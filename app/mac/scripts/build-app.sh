@@ -14,7 +14,7 @@ trap 'rm -r -f -- "$work"' EXIT
 # Command Line Tools, а не Xcode: у людей стоят только они, и сборка должна проходить без остального
 export DEVELOPER_DIR=/Library/Developer/CommandLineTools
 sha="$(git -C "$repo" rev-parse HEAD)"
-client=(tg_read.py tg_read.py.lock tg_read_mcp.py tg_read_mcp.py.lock)
+client=(tg_read.py tg_read.py.lock tg_read_mcp.py tg_read_mcp.py.lock tg_voice.py tg_voice.py.lock)
 git -C "$repo" archive "$sha" -- app/mac "${client[@]}" | tar -x -C "$work"
 src="$work/app/mac"
 swift build --package-path "$src" -c release --product TgReadBar >&2

@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!-- Окно «подтвердите действие» для режимов write и full. Пароль — самого пользователя (auth_self), каждый раз заново (не _keep).
+     Подробности к вопросу polkit принимает только от root и владельца действия: владелец здесь — служба tg-read. -->
+<policyconfig>
+  <vendor>tg-read</vendor>
+  <action id="local.tg-read.confirm">
+    <description>Confirm an action in Telegram</description>
+    <description xml:lang="ru">Подтвердить действие в Telegram</description>
+    <message>TG-Read asks to confirm: $(text)</message>
+    <message xml:lang="ru">TG-Read просит подтвердить: $(text)</message>
+    <defaults>
+      <allow_any>auth_self</allow_any>
+      <allow_inactive>auth_self</allow_inactive>
+      <allow_active>auth_self</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.owner">unix-user:tg-read</annotate>
+  </action>
+</policyconfig>

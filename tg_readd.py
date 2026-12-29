@@ -3,7 +3,7 @@
 # requires-python = ">=3.11"
 # dependencies = ["telethon==1.46.0"]
 # ///
-"""Процесс tg-read: единственное место, где живёт ключ сессии Telegram. Только чтение.
+"""Процесс tg-read: единственное место, где живёт ключ сессии Telegram. По умолчанию — только чтение.
 
 Устройство (подробно — README, «Безопасность»):
 
@@ -25,13 +25,16 @@
   tg-readd login [--account ИМЯ]      вход (в своём терминале): телефон и код; api_id и api_hash — только в первый раз.
                                       --account — ещё один аккаунт; после отзыва сессии login заменяет её сам
   tg-readd logout [--account ИМЯ | --all]   завершить сессию в Telegram и удалить её ключ (--all — и запись целиком)
+  tg-readd access [read|write|full]   режим: показать или сменить (файл root, спросит sudo); правила режимов — tg_access.py
   tg-readd lock-key                   пересоздать запись так, чтобы без окна её читал только хранитель
   serve --guarded --key-fd N --listen-fd M   запускает хранитель; вручную не используется
 
 Проверки процесса:
 
-  - только чтение: методы из ALLOWED и наборов для флагов клиента (WIRE), обёртки — только InvokeWithoutUpdates и
+  - режим read (по умолчанию) — только чтение: методы из ALLOWED и наборов для флагов клиента (WIRE), обёртки — только InvokeWithoutUpdates и
     InvokeWithTakeout, внутри которых проверяется тоже каждый слой;
+  - режимы write и full: ещё методы из tg_access.WRITE и MANAGE, поля — по закрытому списку; необратимое и первое сообщение в чат —
+    после «да» человека в окне, которое показывает сам процесс; не повторяются никогда;
   - никогда allow_paid_stars (оплата звёздами), CDN, загрузка файлов на сервер, auth.ExportAuthorization/ImportAuthorization
     (перенос входа на другой DC процесс делает сам, токены наружу не отдаёт);
   - служебный чат 777000 (коды входа): запрос к нему отклоняется, ответ, который сам на него указывает (@ник или номер
@@ -51,6 +54,7 @@ import argparse
 import asyncio
 import base64
 import contextlib
+import contextvars
 import fcntl
 import getpass
 import hashlib
@@ -79,6 +83,16 @@ from telethon.tl import functions, types
 from telethon.tl.alltlobjects import LAYER
 from telethon.tl.tlobject import TLObject, TLRequest
 
+sys.path.append(os.path.dirname(os.path.realpath(__file__)))  # хранитель запускает с -I: папки скрипта в путях нет. В конец — модуль
+try:                                                          # рядом не заслонит библиотеку
+    import tg_access
+    from tg_access import Refused
+except ImportError:  # обновление с версии без режимов ставит прежний установщик, а он о tg_access.py не знает: работаем только на чтение
+    tg_access = None
+
+    class Refused(RuntimeError):
+        """Запрос отклонён проверкой процесса (до отправки в Telegram)."""
+
 SERVICE = "tg-read"
 SYSTEM = "macOS"  # имя системы у сессии в Telegram → Устройства; на Linux его, пути и работу с ключом меняет tg_readd_linux.py
 KEY_SAVED = f"в Связке ключей (служба {SERVICE}), под замком: чтение ключа спрашивает macOS"
@@ -89,6 +103,8 @@ if not re.fullmatch(r"[A-Za-z0-9._-]+", ACCOUNT):  # попадает в ком�
 TELEGRAM_SERVICE_CHAT = 777000  # служебные уведомления Telegram, в том числе коды входа
 INSTALL_ROOT = "/usr/local/opt/tg-readd"  # всё исполняемое — здесь, принадлежит root (install/install.py)
 KEYGUARD = INSTALL_ROOT + "/libexec/tg-keyguard"  # хранитель ключа: единственный в ACL записи, читает без окна
+CONFIRM = INSTALL_ROOT + "/libexec/tg-confirm"  # окно «подтвердите действие» (Touch ID или пароль), ключа не видит
+ACCESS_FILE = INSTALL_ROOT + "/etc/access"  # режим: read, write или full (tg_access.py); меняет человек — tg-readd access
 HOME_DIR = os.path.expanduser("~")
 CACHE_DIR = os.path.join(HOME_DIR, "Library", "Caches", "tg-read")  # кэш клиента tg_read.py (сброс при входе/выходе)
 RUN_DIR = os.environ.get("TG_READ_RUN_DIR") or os.path.join(HOME_DIR, "Library", "Application Support", "tg-read")
@@ -111,6 +127,7 @@ RECONNECT_BASE = 5  # первая пауза, с (дальше удваивае
 RECONNECT_FLOOD = 15  # …после ошибки 429
 RECONNECT_MAX = 300  # потолок паузы между попытками подключиться к Telegram, с
 CONNECT_TIMEOUT = 40  # одно подключение вместе с проверкой сессии (GetState), с
+VERSION = "1.1.0"  # выпуск tg-read, виден в Telegram («Устройства»); та же — в app/mac/Resources/Info.plist и у клиента (тест)
 CONNECT_GAP = 1.0  # между подключениями разных аккаунтов: адрес у них один, а лимит Telegram — на адрес, с
 CLOSE_TIMEOUT = 15  # закрыть прежнее соединение, с
 STABLE_AFTER = 60  # связь продержалась столько — счёт неудач с начала (первая попытка сразу), с
@@ -121,6 +138,7 @@ KICK_OFFLINE = 60  # kickstart перезапускает процесс, есл
 # а не только в клиенте: иначе любой процесс пользователя через сокет перебирал бы номера, и Telegram ограничил бы аккаунт.
 # Счёт — в state.json: перезапуск его не сбрасывает (на Mac этот файл может переписать сам пользователь — там это помеха, а не граница)
 PHONE_PAUSE, PHONE_DAILY = 10, 20
+UNKNOWN_WRITE = "неизвестно, выполнено ли действие: связь оборвалась, повторять нельзя — проверьте в Telegram"
 QUICK_FAIL = 15  # обрыв быстрее этого — сбой связи, а не долгий запрос: первое чтение после подключения повторяется, с
 # Сессия не принята Telegram (отозвана, истекла, аккаунт удалён, ключ продублирован): перезапуск не лечит, только logout и login.
 # AuthKeyNotFound — у Telethon не ошибка RPC: сервер не знает ключа (транспортный код -404), Telethon отключается насовсем.
@@ -161,12 +179,12 @@ POSTS = {"channels.SearchPostsRequest", "channels.CheckSearchPostsFloodRequest"}
 # Команда profile: список аватаров человека и «общие группы» из его профиля — то, что видно, когда открываешь профиль;
 # ничего не меняют, собеседник их не видит
 PROFILE = {"photos.GetUserPhotosRequest", "messages.GetCommonChatsRequest"}
-# profile +номер: человек по номеру (как ссылка t.me/+номер); в контакты не добавляет. Контакты (importContacts,
-# addContact, deleteContacts, getContacts) — никогда
+# profile +номер: человек по номеру (как ссылка t.me/+номер); в контакты не добавляет. Правка контактов (importContacts,
+# addContact, deleteContacts) — никогда
 PHONE = {"contacts.ResolvePhoneRequest"}
 # profile --stories: закреплённые истории профиля — сетка, которую видно на странице профиля, без открытия историй.
 # Просмотр не отмечается: его отмечают stories.readStories / incrementStoryViews, а они, как и остальные stories.*
-# (getPeerStories, getStoriesViews, sendReaction, activateStealthMode…), — никогда (тест)
+# (getAllStories, getStoriesViews, sendReaction, activateStealthMode…), — никогда (тест)
 STORIES = {"stories.GetPinnedStoriesRequest", "stories.GetStoriesByIDRequest"}
 # profile --gifts: подарки, выставленные в профиле, — список; принять, продать, передать, скрыть — другие методы, их нет
 GIFTS = {"payments.GetSavedStarGiftsRequest"}
@@ -192,8 +210,34 @@ SAVED = {"messages.GetSavedDialogsRequest", "messages.GetSavedHistoryRequest"}
 # mentions: непрочитанные упоминания вас и новые реакции на ваши сообщения. Только читают; «просмотрено» ставят
 # readMentions и readReactions — никогда
 MENTIONS = {"messages.GetUnreadMentionsRequest", "messages.GetUnreadReactionsRequest"}
+# --- Чтение, добавленное 28.12.2026 по просьбе владельца. Страница каждого метода — core.telegram.org/method/<имя>; поля — READ_FIELDS
+# scheduled: ваши отложенные сообщения в чате — список; отправить, перенести, удалить — другие методы, их нет
+SCHEDULED = {"messages.GetScheduledHistoryRequest"}
+# contacts, blocked: списки контактов и заблокированных; добавить, удалить, заблокировать — другие методы, их нет
+CONTACTS = {"contacts.GetContactsRequest"}
+BLOCKED = {"contacts.GetBlockedRequest"}
+# admin-log: журнал «Недавние действия»; читать его может только админ, сам просмотр в журнал не попадает
+ADMIN_LOG = {"channels.GetAdminLogRequest"}
+# stats: числа и графики со страницы «Статистика» (loadAsyncGraph — график, который Telegram отдаёт отдельно) и открытые
+# репосты поста. Запрос идёт на DC из channelFull.stats_dc — кроме скачивания, только эти запросы ходят на чужой DC
+STATS = {"stats.GetBroadcastStatsRequest", "stats.GetMegagroupStatsRequest", "stats.GetMessageStatsRequest",
+         "stats.GetMessagePublicForwardsRequest", "stats.LoadAsyncGraphRequest"}
+# privacy: текущие настройки приватности; меняет их account.setPrivacy — никогда
+PRIVACY = {"account.GetPrivacyRequest"}
+# folder-link: превью папки по ссылке t.me/addlist/… до «Добавить»; вступление (joinChatlistInvite) — никогда
+CHATLIST = {"chatlists.CheckChatlistInviteRequest"}
+# quick-replies: ваши быстрые ответы Telegram Business; отправка (sendQuickReplyMessages) и правка — никогда
+QUICK = {"messages.GetQuickRepliesRequest", "messages.GetQuickReplyMessagesRequest"}
+# stickers: установленные у вас наборы; состав набора — getStickerSet (STICKERS), установка — никогда
+MY_STICKERS = {"messages.GetAllStickersRequest"}
+# stories: активные истории человека или канала. Получение просмотра не отмечает: по core.telegram.org/api/stories счётчик и список
+# зрителей меняет только stories.incrementStoryViews, а «прочитано» — stories.readStories; обоих нет и не будет (тест)
+PEER_STORIES = {"stories.GetPeerStoriesRequest"}
+# profile: от чьего имени можно писать в чат (список под полем ввода); выбор (saveDefaultSendAs) — никогда
+SEND_AS = {"channels.GetSendAsRequest"}
 WIRE = (ALLOWED | TRANSCRIBE | TAKEOUT | DOWNLOAD | FIND | POSTS | PROFILE | PHONE | STORIES | GIFTS | MEMBERS | INVITE
-        | SIMILAR | WHO | FACTCHECK | EMOJI | STICKERS | SAVED | MENTIONS)
+        | SIMILAR | WHO | FACTCHECK | EMOJI | STICKERS | SAVED | MENTIONS
+        | SCHEDULED | CONTACTS | BLOCKED | ADMIN_LOG | STATS | PRIVACY | CHATLIST | QUICK | MY_STICKERS | PEER_STORIES | SEND_AS)
 WRAPPERS = {TAKEOUT_WRAPPER, "functions.InvokeWithoutUpdatesRequest"}
 # Для входа и выхода (команды login/logout этого файла; к сокету не относятся)
 LOGIN = {
@@ -210,11 +254,50 @@ FILE_LOCATIONS = (types.InputDocumentFileLocation, types.InputPhotoFileLocation,
 USER_REFS = (types.InputPeerUser, types.InputUser, types.InputPeerUserFromMessage, types.InputUserFromMessage)
 SEARCH_PEERS = (types.InputPeerSelf, types.InputPeerUser, types.InputPeerChat, types.InputPeerChannel,
                 types.InputPeerUserFromMessage, types.InputPeerChannelFromMessage)
+
+
+def _number(top):
+    return lambda v: isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= top
+
+
+def _word(pattern):
+    return lambda v: isinstance(v, str) and re.fullmatch(pattern, v) is not None
+
+
+def _is(*kinds):
+    return lambda v: isinstance(v, kinds)
+
+
+# Поля читающих запросов, закрытым списком: названное обязано пройти проверку, любое другое (и новое в следующих слоях) — быть
+# пустым. hash — только 0: иначе «не изменилось» отвечало бы на догадку о том, что из ответа вырезано
+_ID, _PAGE, _NO_HASH = _number(2**31 - 1), (lambda v: _number(100)(v) and v > 0), _number(0)
+_CHANNEL = _is(types.InputChannel, types.InputChannelFromMessage)
+READ_FIELDS = {
+    "messages.GetScheduledHistoryRequest": {"peer": _is(*SEARCH_PEERS), "hash": _NO_HASH},
+    "contacts.GetContactsRequest": {"hash": _NO_HASH},
+    "contacts.GetBlockedRequest": {"offset": _ID, "limit": _PAGE},
+    "channels.GetAdminLogRequest": {  # q — только пустой: поиск по журналу выдавал бы, есть ли в вырезанном догадка
+        "channel": _CHANNEL, "q": _word(""), "max_id": _number(2**63 - 1), "min_id": _NO_HASH, "limit": _PAGE,
+        "events_filter": lambda v: v is None or isinstance(v, types.ChannelAdminLogEventsFilter)},
+    "stats.GetBroadcastStatsRequest": {"channel": _CHANNEL},
+    "stats.GetMegagroupStatsRequest": {"channel": _CHANNEL},
+    "stats.GetMessageStatsRequest": {"channel": _CHANNEL, "msg_id": _ID},
+    "stats.GetMessagePublicForwardsRequest": {"channel": _CHANNEL, "msg_id": _ID, "offset": _word(r"[\x20-\x7e]{0,512}"), "limit": _PAGE},
+    "stats.LoadAsyncGraphRequest": {"token": _word(r"[\x20-\x7e]{1,1024}")},
+    "account.GetPrivacyRequest": {"key": lambda v: isinstance(v, TLObject) and type(v).__name__.startswith("InputPrivacyKey")},
+    "chatlists.CheckChatlistInviteRequest": {"slug": _word(r"[A-Za-z0-9_-]{1,64}")},
+    "messages.GetQuickRepliesRequest": {"hash": _NO_HASH},
+    "messages.GetQuickReplyMessagesRequest": {"shortcut_id": _ID, "hash": _NO_HASH},
+    "messages.GetAllStickersRequest": {"hash": _NO_HASH},
+    "stories.GetPeerStoriesRequest": {"peer": _is(*SEARCH_PEERS)},
+    "channels.GetSendAsRequest": {"peer": _is(*SEARCH_PEERS)},
+}
+# Журнал звонков — единственный поиск без чата (InputPeerEmpty): только этот фильтр, без текста и отборов. Звонков в 777000 нет
+CALL_FIELDS = {  # дата «не задана» по сокету приходит эпохой: пустую дату TL передаёт нулём
+    "min_date": lambda v: not v or v.timestamp() == 0, "max_date": lambda v: not v or v.timestamp() == 0,
+    "peer": _is(types.InputPeerEmpty), "q": _word(""), "filter": _is(types.InputMessagesFilterPhoneCalls), "offset_id": _ID,
+    "add_offset": _NO_HASH, "limit": _PAGE, "max_id": _NO_HASH, "min_id": _NO_HASH, "hash": _NO_HASH}
 SEARCH_PAGE, SEARCH_TRIES = 100, 5  # clean_search: сколько просить у Telegram и сколько страниц смотреть, если всё вырезано
-
-
-class Refused(RuntimeError):
-    """Запрос отклонён проверкой процесса (до отправки в Telegram)."""
 
 
 class AuthLost(RuntimeError):
@@ -244,6 +327,28 @@ def refs_service_chat(o, depth=0):
     return False
 
 
+def check_write(r, inner):
+    """Пишущий запрос (режимы write и full): сам по себе, не внутри экспорта, и только с полями из закрытого списка."""
+    if any(request_name(layer) == TAKEOUT_WRAPPER for layer in _layers(r)):
+        raise Refused(f"{request_name(inner)} внутри экспорта (InvokeWithTakeout): запись так не отправляется")
+    tg_access.check_fields(request_name(inner), inner)
+
+
+def check_read(name, r, rules):
+    """Поля читающего запроса — закрытым списком. Имя поля в отказе есть, значения нет: отказ попадает в журнал."""
+    for key, value in vars(r).items():
+        if key.startswith("_"):
+            continue
+        ok = rules[key](value) if key in rules else value is None or value is False
+        if not ok:
+            raise Refused(f"{name}: поле {key} tg-read с таким значением не отправляет")
+
+
+def is_call_log(r):
+    return isinstance(r, functions.messages.SearchRequest) and isinstance(r.filter, types.InputMessagesFilterPhoneCalls) and isinstance(
+        r.peer, types.InputPeerEmpty)
+
+
 def check_wire(r, allowed=WIRE):
     """Закрыто по умолчанию: всё, что не опознано как разрешённый запрос, не уходит. Бросает Refused."""
     layers, cur = 0, r
@@ -263,13 +368,17 @@ def check_wire(r, allowed=WIRE):
         raise Refused(f"{request_name(cur)} через CDN Telegram: tg-read его не включает")
     if request_name(cur) in DOWNLOAD and not isinstance(cur.location, FILE_LOCATIONS):
         raise Refused(f"{type(cur.location).__name__}: tg-read скачивает только вложения и фото")
-    if isinstance(cur, functions.messages.SearchRequest) and not isinstance(cur.peer, SEARCH_PEERS):
+    if is_call_log(cur):
+        check_read(request_name(cur), cur, CALL_FIELDS)
+    elif isinstance(cur, functions.messages.SearchRequest) and not isinstance(cur.peer, SEARCH_PEERS):
         raise Refused("поиск без чата: общий поиск — messages.searchGlobal")  # InputPeerEmpty искал бы и в 777000
     for layer in _layers(r):
         if getattr(layer, "allow_paid_stars", None):
             raise Refused(f"{request_name(layer)} с оплатой звёздами: tg-read звёзды не тратит")
     if refs_service_chat(r):
         raise Refused("служебный чат Telegram (777000, коды входа) не читается")
+    if request_name(cur) in READ_FIELDS:
+        check_read(request_name(cur), cur, READ_FIELDS[request_name(cur)])
     return cur
 
 
@@ -317,6 +426,43 @@ def is_service_item(x):
     return False
 
 
+PEOPLE_ROWS = (types.Contact, types.ChannelAdminLogEvent, types.StatsGroupTopPoster, types.StatsGroupTopAdmin,
+               types.StatsGroupTopInviter)  # строка о человеке: он — в user_id
+PEER_ROWS = {types.PeerBlocked: "peer_id", types.SendAsPeer: "peer", types.PublicForwardStory: "peer",
+             types.ChannelParticipantBanned: "peer"}  # profile --banned
+
+
+def is_service_row(x):
+    """Строка нового ответа о служебном чате: контакт, заблокированный, событие журнала, история, репост."""
+    if isinstance(x, types.PeerUser):  # списки чатов (папка по ссылке)
+        return x.user_id == TELEGRAM_SERVICE_CHAT
+    if isinstance(x, PEOPLE_ROWS) and x.user_id == TELEGRAM_SERVICE_CHAT:
+        return True
+    if isinstance(x, types.ChannelAdminLogEvent):  # событие с сообщением служебного чата (удалили, исправили, закрепили пересланное)
+        for v in vars(x.action).values():
+            who = getattr(v, "peer", None) if hasattr(v, "peer") else types.PeerUser(getattr(v, "user_id", None) or 0)
+            if is_service_item(v) or is_service_peer(who):
+                return True
+        return getattr(x.action, "user_id", None) == TELEGRAM_SERVICE_CHAT
+    if isinstance(x, types.PublicForwardMessage):
+        return is_service_item(x.message)
+    if isinstance(x, types.StoryItem):
+        return is_service_peer(x.from_id) or is_service_peer(getattr(x.fwd_from, "from_", None))
+    field = PEER_ROWS.get(type(x))
+    return field is not None and (is_service_peer(getattr(x, field)) or is_service_row(getattr(x, "story", None)))
+
+
+def drop_service_user(result):
+    """Из новых ответов служебный чат уходит и из списка людей: его имя и номер выдали бы, что в ответе было что-то от него."""
+    users = getattr(result, "users", None)
+    if isinstance(users, list):
+        result.users = [u for u in users if getattr(u, "id", None) != TELEGRAM_SERVICE_CHAT]
+    for rule in getattr(result, "rules", None) or []:  # настройки приватности: исключения — просто id людей
+        if isinstance(getattr(rule, "users", None), list):
+            rule.users = [u for u in rule.users if u != TELEGRAM_SERVICE_CHAT]
+    return result
+
+
 def refuse_service_result(result):
     """Ответ, который целиком указывает на служебный чат (@ник или номер разрешился в 777000), не отдаём: вырезать из него
     нечего — сам ответ и есть ссылка на чат. Бросает Refused."""
@@ -345,7 +491,7 @@ def scrub(o, stats, depth=0):
                 stats["cut"] = stats.get("cut", 0) + 1
                 keep.append(x)
                 continue
-            if is_service_item(x) or (type(x).__name__ in ("SavedDialog", "MonoForumDialog")
+            if is_service_item(x) or is_service_row(x) or (type(x).__name__ in ("SavedDialog", "MonoForumDialog")
                                       and is_service_peer(getattr(x, "peer", None))):
                 # раздел Избранного «Telegram» вырезается целиком: в нём только пересланное из служебного чата
                 stats["cut"] = stats.get("cut", 0) + 1
@@ -1026,8 +1172,19 @@ def ensure_dir(path):
 
 
 def code_hash():
-    with open(os.path.realpath(__file__), "rb") as f:
-        return hashlib.sha256(f.read()).hexdigest()[:16]
+    h = hashlib.sha256()
+    for path in filter(None, (__file__, getattr(tg_access, "__file__", None))):
+        with open(os.path.realpath(path), "rb") as f:
+            h.update(f.read())
+    return h.hexdigest()[:16]
+
+
+def read_access():
+    """(режим, замечание) из файла root. Модуля режимов нет или файл вызывает сомнение — read."""
+    if tg_access is None:
+        return "read", ("режимы доступа поставились не полностью: прежний установщик о них не знал. Запустите обновление ещё раз: tg-readd-update"
+                        + (" --latest" if sys.platform == "darwin" else ""))
+    return tg_access.read_mode(ACCESS_FILE)
 
 
 def notify(text):
@@ -1052,6 +1209,18 @@ def peer_uid(sock):
 
 def peer_ok(uid):
     return uid == os.getuid()
+
+
+CLIENT = contextvars.ContextVar("client", default=None)  # чей запрос выполняется (peer_process): polkit спрашивает в его сеансе
+
+
+def peer_process(sock):
+    """Процесс клиента для окна подтверждения. macOS он не нужен: окно видит тот, кто за экраном."""
+    return None
+
+
+def confirm_window():
+    return tg_access.confirm_mac(CONFIRM)
 
 
 def rpc_raw(e):
@@ -1159,11 +1328,14 @@ class TelegramBackend:
     """Клиент Telethon с ключом в памяти; запросы клиентов уходят прямо в MTProto-отправитель. uid — id аккаунта из записи
     (0 — запись прежнего формата, id неизвестен): при старте сверяется с тем, что ответил Telegram."""
 
-    def __init__(self, api_id, api_hash, session, uid=0):
+    def __init__(self, api_id, api_hash, session, uid=0, access="read"):
         self.uid = uid
+        self._stale = {}  # соединение к чужому DC, где вход не принят -> его счётчик занятости у Telethon (_give_back)
+        self._returning = set()  # идущие _give_back: сам цикл событий держит задачи лишь слабыми ссылками
+        rights = "только чтение" if access == "read" else tg_access.MODE_NAMES[access]
         self.client = TelegramClient(
-            StringSession(session), api_id, api_hash, device_model="tg-read (только чтение)", system_version=SYSTEM,
-            app_version="1.0", lang_code="ru", system_lang_code="ru", receive_updates=False)
+            StringSession(session), api_id, api_hash, device_model=f"tg-read ({rights})", system_version=SYSTEM,
+            app_version=VERSION, lang_code="ru", system_lang_code="ru", receive_updates=False)
 
         async def no_cdn(cdn_redirect):
             raise Refused("скачивание через CDN Telegram: tg-read его не включает")
@@ -1238,18 +1410,25 @@ class TelegramBackend:
         if dc is None or dc == c.session.dc_id:
             return await settle(c._sender.send(request), self._lost())
         try:
-            sender = await self._borrow(c, dc)
+            sender, stale = await self._borrow(c, dc), False
             try:
                 return await settle(sender.send(request), getattr(sender, "_disconnected", None))
+            except AUTH_ERRORS:
+                stale = True
+                raise
             finally:
-                await c._return_exported_sender(sender)
+                # Отдельной задачей: запрос, отменённый по сроку прямо здесь, иначе оставил бы соединение занятым навсегда
+                back = asyncio.create_task(self._give_back(sender, dc, stale))
+                self._returning.add(back)
+                back.add_done_callback(self._returning.discard)
+                await asyncio.shield(back)
         except InvalidBufferError as e:
             GATE.failed(e)  # 429 относится к адресу, а не к DC: следующее подключение, чьё угодно, — после паузы
             raise
 
     @staticmethod
     async def _borrow(client, dc):
-        """Соединение к другому DC (скачивание). Оборвавшееся Telethon так и выдавал бы дальше — создаём заново."""
+        """Соединение к другому DC (скачивание, статистика). Оборвавшееся Telethon так и выдавал бы дальше — создаём заново."""
         async with client._borrow_sender_lock:  # этот же словарь обходит уборка простаивающих соединений Telethon
             state, old = client._borrowed_senders.get(dc, (None, None))
             if old is not None and not old.is_connected() and not state.need_connect():
@@ -1259,6 +1438,28 @@ class TelegramBackend:
         if fresh:
             await GATE.wait()
         return await client._borrow_exported_sender(dc)
+
+    async def _give_back(self, sender, dc, stale):
+        """Вернуть соединение к чужому DC. stale — вход на нём не принят: Telethon выдавал бы его и дальше, а после простоя подключал
+        бы с тем же ключом без нового переноса входа. Такое убираем, следующий запрос откроет новое; закрывает его последний, кто им
+        занят. Новое соединение, которое к этому времени открыл другой запрос, не трогаем."""
+        c = self.client
+        async with c._borrow_sender_lock:
+            state, held = c._borrowed_senders.get(dc, (None, None))
+            if stale and held is sender:
+                del c._borrowed_senders[dc]
+                self._stale[sender] = state
+            state = self._stale.get(sender)
+            if state is not None:
+                state.add_return()
+                if state._n:
+                    return
+                del self._stale[sender]
+        if state is None:
+            await c._return_exported_sender(sender)
+            return
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(sender.disconnect(), CLOSE_TIMEOUT)
 
     async def _open_dc(self, dc_id):
         """Вместо `_create_exported_sender` Telethon: те же шаги (подключиться, перенести вход), но одна попытка — одно
@@ -1272,9 +1473,10 @@ class TelegramBackend:
             auth = await settle(c(functions.auth.ExportAuthorizationRequest(dc_id)), self._lost())
             c._init_request.query = functions.auth.ImportAuthorizationRequest(id=auth.id, bytes=auth.bytes)
             await settle(sender.send(functions.InvokeWithLayerRequest(LAYER, c._init_request)), sender._disconnected)
-        except BaseException:
+        except BaseException as e:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(sender.disconnect(), CLOSE_TIMEOUT)
+            e.tg_transfer = True  # не принят сам перенос входа: повторять его незачем (Daemon._send)
             raise
         return sender
 
@@ -1294,7 +1496,7 @@ class TelegramBackend:
 
 
 class Daemon:
-    def __init__(self, backend, run_dir=None, idle_hours=IDLE_HOURS, key_note="", name=DEFAULT_NAME):
+    def __init__(self, backend, run_dir=None, idle_hours=IDLE_HOURS, key_note="", name=DEFAULT_NAME, access="read", window=None, record=None, label=""):
         self.backend, self.run_dir, self.idle_hours, self.key_note = backend, run_dir or RUN_DIR, idle_hours, key_note
         self.name = name  # имя аккаунта в записи tg-read (у каждого аккаунта свой Daemon: бэкенд, пауза, состояние)
         self.started, self.last_call = time.time(), time.time()
@@ -1316,6 +1518,11 @@ class Daemon:
         self.phone_last, self.phone_day, self.phone_count = 0.0, "", 0  # лимит contacts.resolvePhone (PHONE_*)
         self.phone_restored = False
         self.lock = asyncio.Lock()
+        self.access = access if tg_access else "read"  # режим на всё время процесса: tg-readd access его перезапускает
+        self.writes = tg_access.EXTRA[self.access] if tg_access else set()
+        self.gate = None
+        if self.writes:
+            self.gate = tg_access.Gate(window, self._ask, record, is_service_item, label)  # окно и счётчики — make_window, limits_record
         self._last = 0.0
         self.server = None
         self.stop_reason = None
@@ -1365,6 +1572,7 @@ class Daemon:
             log.warning("отклонено подключение: uid %s", uid)
             writer.close()
             return
+        CLIENT.set(peer_process(sock))  # у каждого соединения своя задача asyncio, а значит и своё значение
         used = set()  # аккаунты, которым это соединение присылало запросы: пока оно открыто, клиент работает
         try:
             while True:
@@ -1460,7 +1668,11 @@ class Daemon:
     async def call(self, msg):
         self.last_call = time.time()
         self.stats["calls"] += 1
-        name = "?"
+        name, sent = "?", False
+
+        def leaving():
+            nonlocal sent
+            sent = True
         try:
             try:
                 req = parse_request(base64.b64decode(msg["req"], validate=True))
@@ -1468,12 +1680,14 @@ class Daemon:
                 raise
             except Exception:
                 raise Refused("запрос не разобран") from None
-            inner = check_wire(req)
+            inner = check_wire(req, WIRE | self.writes) if self.writes else check_wire(req)
             name = request_name(inner)
+            if name in self.writes:
+                check_write(req, inner)
             dc = msg.get("dc")
             if dc is not None and (not isinstance(dc, int) or isinstance(dc, bool) or not 1 <= dc <= 10
-                                   or name not in DOWNLOAD):
-                raise Refused("другой DC — только для upload.GetFile")
+                                   or name not in DOWNLOAD | STATS):
+                raise Refused("другой DC — только для upload.GetFile и статистики")
             if self.auth_lost:  # Telegram сессию не принимает: не дёргаем его, клиенту — та же ошибка (у него код 7)
                 self.stats["auth"] += 1
                 self.fail_streak += 1
@@ -1483,9 +1697,11 @@ class Daemon:
                     await asyncio.wait_for(self._ready.wait(), READY_WAIT)
                 if self.starting or self.auth_lost:
                     self.stats["failed"] += 1
-                    return {"conn": "процесс ещё не подключился к Telegram (tg-readd status)"}
+                    return self._not_sent(name, "процесс ещё не подключился к Telegram (tg-readd status)")
             if name in PHONE:
                 self.phone_gate()
+            if name in self.writes:  # человек отвечает до минуты, поэтому не под self.lock: чтение продолжает работать
+                await self.gate.permit(name, inner, CLIENT.get())
             t0 = time.monotonic()
             async with self.lock:
                 if isinstance(inner, functions.messages.SearchGlobalRequest):
@@ -1498,16 +1714,28 @@ class Daemon:
                     limit, inner.limit, inner.hash = inner.limit, SEARCH_PAGE, 0  # hash — ответ «не изменилось»
                     result = clean_search(scrub(await self._send(req, dc, name), {}), limit)
                 else:
-                    result = await self._send(req, dc, name)
+                    result = await self._send(req, dc, name, leaving)
             self.last_ok, self.fail_streak, self.ok_since_ready = time.time(), 0, True
             refuse_service_result(result)
+            if name in READ_FIELDS or name in MEMBERS or is_call_log(inner):
+                drop_service_user(result)
+            came = len(result.events) if name in ADMIN_LOG else 0
             result = scrub(result, {})  # сколько вырезано — ни в status, ни в журнал: по счётчику угадывали бы текст
             data = encode_result(result)
             self.stats["ok"] += 1
             log.info("%s ok %d мс", name, (time.monotonic() - t0) * 1000)
-            return {"ok": base64.b64encode(data).decode()}
+            reply = {"ok": base64.b64encode(data).decode()}
+            if came and len(result.events) < inner.limit:
+                # Страница журнала короче, чем просили. У непустой метка не говорит, вырезано ли что-то или Telegram столько и прислал.
+                # У пустой она значит «вырезано всё»: Telegram что-то прислал, а отдать нечего; без неё страница выглядела бы концом
+                # журнала. Это безопасно: сколько вырезано, не сказано, а поиск по журналу (q) процесс не принимает (READ_FIELDS), поэтому
+                # подобрать по метке текст служебного сообщения нельзя
+                reply["partial"] = True
+            return reply
         except Refused as e:
             self.stats["refused"] += 1
+            if sent and name in self.writes:  # отклонён ответ, а не запрос: действие уже выполнено
+                return {"conn": UNKNOWN_WRITE}
             self.recent_refusals = (self.recent_refusals + [f"{datetime.now():%H:%M:%S} {e}"])[-5:]
             log.warning("отклонено %s: %s", name, e)
             return {"refused": str(e)}
@@ -1518,6 +1746,8 @@ class Daemon:
         except RPCError as e:
             self.stats["rpc_errors"] += 1
             code, message = rpc_raw(e)
+            if message == "PEER_FLOOD" and name in self.writes:
+                self.gate.peer_flood()
             if isinstance(e, AUTH_ERRORS) and msg.get("dc") is None:  # на чужом DC 401 — дело переноса входа, не сессии
                 self.lose_auth(e)
                 self.fail_streak += 1
@@ -1529,12 +1759,20 @@ class Daemon:
             self.stats["failed"] += 1
             self.fail_streak += 1
             log.warning("%s обрыв связи: %s", name, link_error(e))
-            return {"conn": self.network or link_error(e)}
+            if sent and name in self.writes:  # не повторяем: Telegram мог успеть, и повтор отправил бы второе сообщение
+                return {"conn": f"{UNKNOWN_WRITE} ({link_error(e)})"}
+            return self._not_sent(name, self.network or link_error(e))
         except Exception as e:
             self.stats["failed"] += 1
             self.fail_streak += 1
             log.warning("%s сбой: %s", name, type(e).__name__)  # без трассировки: в тексте ошибок Telethon бывают байты ответа
+            if sent and name in self.writes:
+                return {"conn": UNKNOWN_WRITE}
             return {"failed": type(e).__name__}
+
+    def _not_sent(self, name, why):
+        """Нет связи, а запрос ещё не уходил. О пишущем так и сказать: «conn» клиент понял бы как «неизвестно, выполнено ли»."""
+        return {"refused": f"{why}. В Telegram ничего не отправлено"} if name in self.writes else {"conn": why}
 
     async def _search_everywhere(self, req, inner):
         """Общий поиск. Telegram ищет и в служебном чате, поэтому просим полную страницу, а вырезаем и обрезаем сами. Страница
@@ -1550,6 +1788,11 @@ class Daemon:
                 inner.offset_rate, inner.offset_id, inner.offset_peer = place
         return result
 
+    async def _ask(self, req):
+        """Читающий запрос самого процесса: сведения для окна подтверждения."""
+        async with self.lock:
+            return await self._send(req, None, request_name(req))
+
     async def _pace(self):
         wait = self._last + MIN_INTERVAL - time.monotonic()
         if wait > 0:
@@ -1561,39 +1804,45 @@ class Daemon:
         connected = getattr(self.backend, "connected", None)
         return not self.link_dead and (connected is None or bool(connected()))
 
-    async def _send(self, req, dc, name):
+    async def _send(self, req, dc, name, leaving=lambda: None):
         """Запрос в Telegram (под self.lock). Связи нет — сначала восстановить её: такой запрос ещё не уходил, поэтому это
-        годится и для тех, что не повторяются. Связь оборвалась на самом запросе — чтение из ALLOWED и скачивание куска
-        файла повторяются один раз после переподключения; чтение — ещё и когда первый запрос после подключения упал
+        годится и для тех, что не повторяются. Связь оборвалась на самом запросе — чтение из ALLOWED, статистика и скачивание
+        куска файла повторяются один раз после переподключения; чтение — ещё и когда первый запрос после подключения упал
         быстро (18.10: первый после старта — TimeoutError, второй прошёл), а кусок файла — и когда оборвалось только
-        соединение с чужим DC (backend.send откроет новое). Поиск по тексту постов, расшифровка и экспорт не
-        повторяются никогда: Telegram мог успеть их выполнить, и повтор потратил бы лимит."""
+        соединение с чужим DC (backend.send откроет новое). Чужой DC не принял вход — тоже один повтор, уже с новым переносом входа
+        (прежнее соединение backend.send закрыл). Больше двух отправок не бывает. Поиск по тексту постов, расшифровка и экспорт не
+        повторяются никогда: Telegram мог успеть их выполнить, и повтор потратил бы лимит.
+        leaving() — сразу перед передачей в связь: до неё запрос точно не уходил."""
         if self.ready_at is not None and not self.online() and not await self._restore():
             raise ConnectionError(self.network)
         await self._pace()
         t0 = time.monotonic()
+        leaving()
         try:
             return await asyncio.wait_for(self.backend.send(req, dc), CALL_TIMEOUT)
-        except (*LINK_ERRORS, AuthKeyNotFound) as e:
+        except (*LINK_ERRORS, AuthKeyNotFound, *AUTH_ERRORS) as e:
             first = e
         spent = time.monotonic() - t0
+        foreign = dc is not None and dc != self.backend.dc()[0]  # файл или статистика на другом DC — своё соединение
+        refused = isinstance(first, AUTH_ERRORS)
+        if refused and (not foreign or getattr(first, "tg_transfer", False)):
+            raise first
         if self.ready_at is None:  # до первого подключения подключает только start_account: два подключения одной
             raise first            # сессии — AUTH_KEY_DUPLICATED
-        foreign = dc is not None and dc != self.backend.dc()[0]  # файл на другом DC — своё соединение, главное ни при чём
         if isinstance(first, asyncio.TimeoutError) and spent >= CALL_TIMEOUT * 0.9:
             # Соединение числится живым, но не отвечает. Клиент уже ждал две минуты: ответ — сразу, связь чинит link_watch
             await self._silent(foreign, dc)
             raise first
         if self.online():
             again = foreign or name in ALLOWED and not self.ok_since_ready and spent < QUICK_FAIL
-        elif name in ALLOWED or name in DOWNLOAD:
+        elif name in ALLOWED or name in DOWNLOAD or name in STATS:
             again = await self._restore()
         else:
             await self._recover()
             again = False
         if not again:
             raise first
-        log.info("%s: повтор после %s", name, link_error(first))
+        log.info("%s: повтор после %s", name, type(first).__name__ if refused else link_error(first))
         await self._pace()
         t0 = time.monotonic()
         try:
@@ -1711,7 +1960,7 @@ class Daemon:
             "key_note": self.key_note, "ready_at": self.ready_at, "last_ok": self.last_ok, "fail_streak": self.fail_streak,
             "auth_lost": dict(self.auth_lost) if self.auth_lost else None, "name": self.name,
             "online": bool(self.ready_at) and self.online(), "offline_since": self.offline_since,
-            "flood_until": self.flood_until, "busy": self.clients > 0 or self.lock.locked(),
+            "access": self.access, "flood_until": self.flood_until, "busy": self.clients > 0 or self.lock.locked(),
         }
 
 
@@ -1869,6 +2118,18 @@ def offline_lines(st, accounts=()):
     return out
 
 
+def access_line(running):
+    """Режим работающего процесса и расхождение с файлом (процесс читает его один раз — при старте)."""
+    mode, note = read_access()
+    if running not in ("read", "write", "full"):  # процесс прежней версии поля не отдаёт: он умеет только читать
+        running = "read"
+    names = tg_access.MODE_NAMES if tg_access else {"read": "только чтение"}
+    line = f"{names.get(running, running)} ({running}). Изменить может только человек: tg-readd access"
+    if mode != running:
+        line += f"\n!! В файле режима уже {mode}: вступит в силу после перезапуска процесса"
+    return line + (f"\n!! Режим read, потому что {note}" if note and mode == "read" else "")
+
+
 def print_status(st):
     c = st["stats"]
     accounts = st.get("accounts") if isinstance(st.get("accounts"), list) else []
@@ -1884,6 +2145,7 @@ def print_status(st):
     who = f"аккаунты: {clean_text(st['account'], 400)}" if many else f"аккаунт {clean_text(st['account'], 80) or '—'}"
     print(f"tg-readd работает: pid {st['pid']}, с {datetime.fromtimestamp(st['started']):%d.%m %H:%M} "
           f"({human_since(st['started'])}), {who}.")
+    print(f"Режим: {access_line(st.get('access'))}")
     print(f"Запросов {c['calls']}: выполнено {c['ok']}, отклонено защитой {c['refused']}, "
           f"ответов Telegram с ошибкой {c['rpc_errors']}, сбоев {c['failed']}.")
     last = f"последний запрос {human_since(st['last_call'])} назад" if c["calls"] else "запросов ещё не было"
@@ -1973,6 +2235,23 @@ def state_load(name=STATE_NAME):
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
+
+
+DENIALS_NAME = "denials.json"  # отказы в окне подтверждения и пауза после них
+
+
+def signed_record(name, session):
+    """Подписанный счётчик режимов записи; ключ подписи — от ключа этой сессии (наружу и на диск не уходит ни тот, ни другой)."""
+    return tg_access.Record(run_path(name), tg_access.record_key(StringSession(session).auth_key.key), state_save, tg_access.mode_fresh(ACCESS_FILE))
+
+
+def make_window(session):
+    """Одно окно на процесс; session — первого аккаунта."""
+    return tg_access.Window(confirm_window(), signed_record(DENIALS_NAME, session))
+
+
+def limits_record(name, session):
+    return signed_record(f"limits.{name}.json", session)
 
 
 def state_save(data, name=STATE_NAME):
@@ -2147,8 +2426,14 @@ async def cmd_serve(args):
         raise SystemExit("В записи tg-read нет аккаунтов (api_id и api_hash сохранены): войдите — tg-readd login.")
     listener = socket.socket(fileno=args.listen_fd)
     daemons = {}
+    access, note = read_access()
+    if note:
+        log.warning("режим read: %s", note)
+    window = make_window(ring.accounts[0][2]) if access != "read" else None
     for name, uid, session in ring.accounts:
-        d = Daemon(TelegramBackend(ring.api_id, ring.api_hash, session, uid), idle_hours=args.idle_hours, name=name)  # следит Hub
+        d = Daemon(TelegramBackend(ring.api_id, ring.api_hash, session, uid, access), idle_hours=args.idle_hours, name=name,
+                   access=access, window=window, record=limits_record(name, session) if window else None,
+                   label=name if len(ring.accounts) > 1 else "")  # следит Hub
         d.network, d.offline_since = "подключаюсь к Telegram", time.time()
         d.starting = True
         daemons[name] = d
@@ -2172,7 +2457,7 @@ async def cmd_serve(args):
         for fut in asyncio.as_completed(tasks):
             results.append(await fut)
             if results[-1] == "ok" and results.count("ok") == 1:
-                log.info("запущен: pid %d, файл %s, аккаунтов %d", os.getpid(), code_hash(), len(daemons))
+                log.info("запущен: pid %d, файл %s, аккаунтов %d, режим %s", os.getpid(), code_hash(), len(daemons), access)
         if not hub.stopped.is_set():
             if "ok" not in results and "crash" in results:  # упали все: это сбой процесса (перезапуск, счётчик сбоев)
                 raise next(d.crash for d in daemons.values() if d.crash)
@@ -2287,6 +2572,7 @@ def cmd_status(args):
             print(auth_lost_line(info, name if len(lost) > 1 or name != DEFAULT_NAME else None))
         agent = "установлен" if os.path.exists(PLIST_PATH) else "не установлен (install/install.py)"
         print(f"tg-readd не запущен. Агент автозапуска: {agent}.")
+        print(f"Режим: {access_line(read_access()[0])}")
         if st.get("last_stop"):
             print(f"Последняя остановка {datetime.fromtimestamp(st.get('last_stop_at', 0)):%d.%m %H:%M}: {st['last_stop']}")
         if st.get("gave_up"):
@@ -2432,7 +2718,7 @@ class DirectClient(TelegramClient):
 def make_login_client(api_id, api_hash, session=""):
     return DirectClient(
         StringSession(session), api_id, api_hash, device_model="tg-read (только чтение)", system_version=SYSTEM,
-        app_version="1.0", lang_code="ru", system_lang_code="ru", receive_updates=False, raise_last_call_error=True)
+        app_version=VERSION, lang_code="ru", system_lang_code="ru", receive_updates=False, raise_last_call_error=True)
 
 
 def account_cache_dir(name):
@@ -3013,7 +3299,7 @@ def cmd_kickstart(args):
     return 3
 
 
-HUMAN_ONLY = ("login", "logout", "lock-key", "setup", "activate", "stop", "reset")   # Claude выполняет только status и kickstart
+HUMAN_ONLY = ("login", "logout", "lock-key", "setup", "activate", "stop", "reset")   # и access с режимом; Claude выполняет только status и kickstart
 
 
 def require_terminal(cmd):
@@ -3041,6 +3327,59 @@ def fresh_process(since):
     pid, started = st.get("pid"), st.get("started")
     return (isinstance(pid, int) and not isinstance(pid, bool) and isinstance(started, (int, float)) and started >= since
             and pid_alive(pid))
+
+
+ACCESS_AS_ROOT = False  # Linux: служба системная, и перезапускает её root
+
+
+def cmd_access(args):
+    """Показать режим или сменить его. Меняет root (sudo спросит пароль или палец), вопрос и объяснение — до sudo."""
+    mode, note = read_access()
+    if tg_access is None:
+        raise SystemExit(f"Режим: только чтение (read). {note[0].upper()}{note[1:]}.")
+    want = args.mode
+    if want is None:
+        print(f"Режим сейчас: {tg_access.MODE_NAMES[mode]} ({mode})." + (f" Замечание: {note}." if note else ""))
+        for m in tg_access.MODES:
+            print(f"\n  {m} — {tg_access.MODE_NAMES[m]}\n    " + tg_access.MODE_TEXT[m].replace("\n", "\n    "))
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            print("\nСменить может только человек в своём терминале: tg-readd access read|write|full")
+            return 0
+        want = input("\nНовый режим (read, write или full; Enter — оставить как есть): ").strip().lower()
+        if not want:
+            return 0
+        if want not in tg_access.MODES:
+            print("Такого режима нет — ничего не менял.")
+            return 2
+        require_terminal("access")
+    check_installed()
+    if not args.confirmed:
+        print(f"\n{tg_access.MODE_NAMES[want].capitalize()} ({want}).\n{tg_access.MODE_TEXT[want]}")
+        if input("Включить этот режим? y — да, Enter — нет: ").strip().lower() not in ("y", "yes", "д", "да"):
+            print("Ничего не менял.")
+            return 1
+    if os.geteuid() != 0:
+        r = subprocess.run(["/usr/bin/sudo", "-k", INSTALL_ROOT + "/bin/tg-readd", "access", want, "--confirmed"], check=False)
+        if r.returncode != 0:
+            print("Режим не изменён.")
+            return 1
+        return 0 if ACCESS_AS_ROOT else restart_for_access(args)
+    tg_access.write_mode(ACCESS_FILE, want)
+    print(f"Режим записан: {want}.", flush=True)
+    return restart_for_access(args) if ACCESS_AS_ROOT else 0
+
+
+def restart_for_access(args):
+    try:
+        have = kc_exists()
+    except SystemExit:  # Связка не ответила: причину скажет перезапуск
+        have = True
+    if not have or not os.path.exists(PLIST_PATH):
+        return 0  # входа ещё не было: перезапускать нечего
+    code = restart_after_key_change(args)
+    if code == 0:
+        print("Процесс перезапущен. Ассистенту нужен новый сеанс: список инструментов MCP-сервер составляет при старте.")
+    return code
 
 
 def wait_up(seconds, since):
@@ -3137,6 +3476,9 @@ def main():
                     help="остановиться после стольких часов без запросов (по умолчанию 0 — не останавливаться)")
     for name in ("status", "stop", "reset", "kickstart", "activate", "lock-key", "setup"):
         sub.add_parser(name)
+    ac = sub.add_parser("access", help="режим доступа: показать или сменить (сменить может только человек)")
+    ac.add_argument("mode", nargs="?", choices=("read", "write", "full"))
+    ac.add_argument("--confirmed", action="store_true", help=argparse.SUPPRESS)  # вопрос уже задан — до sudo
     li = sub.add_parser("login", help="войти: первый аккаунт, ещё один (--account ИМЯ) или заново после отзыва сессии")
     li.add_argument("--account", help="имя аккаунта в tg-read (латиница, например work); без него — первый аккаунт")
     li.add_argument("--qr", action="store_true",
@@ -3147,7 +3489,7 @@ def main():
     who.add_argument("--all", action="store_true", help="из всех аккаунтов и удалить запись целиком, с api_id и api_hash")
     args = p.parse_args()
     try:
-        if args.cmd in HUMAN_ONLY:
+        if args.cmd in HUMAN_ONLY or args.cmd == "access" and args.mode:
             require_terminal(args.cmd)
         if args.cmd == "serve":
             sys.exit(serve_main(args))

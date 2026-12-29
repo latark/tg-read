@@ -116,13 +116,13 @@ final class AppModel {
         notice = nil
         let file = paths.root.appending(path: "share/tg-read-\(step.rawValue).terminal")
         guard FileManager.default.fileExists(atPath: file.path) else {
-            notice = "Для этого нужна новая версия службы."
+            notice = Words.missing(step.rawValue, access: snapshot.status?.access)
             return
         }
         NSWorkspace.shared.open(file)
     }
 
-    enum Step: String { case setup, login, reset, restart }
+    enum Step: String { case setup, login, reset, restart, access }
 
     func openLog() {
         NSWorkspace.shared.open(

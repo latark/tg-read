@@ -9,7 +9,9 @@
 Идут и на Mac, и на Linux. Печатает OK/FAIL по каждой проверке, код выхода 1 при любом FAIL.
 """
 
+import asyncio
 import contextlib
+import ctypes
 import importlib.util
 import io
 import json
@@ -17,8 +19,10 @@ import os
 import re
 import signal
 import socket
+import struct
 import sys
 import tempfile
+import threading
 import tomllib
 from pathlib import Path
 from types import SimpleNamespace
@@ -183,6 +187,214 @@ check("setup: входит без входа, без аккаунтов и с о
     ["login", "restart", 0], ["login", "restart", 0], ["kick", "login", "restart", 0], ["kick", 0], ["kick", 3]])
 check("setup: вход не удался — остановленная служба поднята", setup([[1]], 4, True) == ["kick", "login", "restart"])
 
+# --- Окно подтверждения (polkit) ---
+access = d.tg_access
+
+
+def polkit(code, client=(10, 20, 1000)):
+    """(ответ, что запущено и что подано на stdin) при таком коде выхода."""
+    ran = []
+
+    async def window(argv, text=None, seconds=0):
+        ran.append((argv, text))
+        return code
+    with patched(access, run_window=window):
+        return asyncio.run(d.confirm_window()("вопрос", client)), ran
+
+
+check("окно polkit: «да» — только свой код; обычный конец программы, сбой, сигнал, тайм-аут, нет программы — не «да»", [polkit(c)[0] for c in (
+    lin.POLKIT_YES, lin.POLKIT_NO, lin.POLKIT_UNAVAILABLE, 0, 1, 2, -9, None, access.TIMEOUT, lin.POLKIT_UNASKED)]
+      == [access.YES, access.NO, *[access.UNAVAILABLE] * 6, access.TIMEOUT, access.UNASKED])
+check("окно polkit: служба на Linux считает текст окна разметкой", access.MARKUP is True)
+check("окно polkit: клиент неизвестен — «недоступно», ничего не запущено", polkit(lin.POLKIT_YES, None) == (access.UNAVAILABLE, []))
+argv, stdin_text = polkit(lin.POLKIT_YES)[1][0]
+check("окно polkit: текст — через stdin, в аргументах его нет; Python и файл — из установки, -I", stdin_text == "вопрос" and "вопрос" not in " ".join(argv)
+      and argv == [d.INSTALL_ROOT + "/python/bin/python3", "-I", os.path.realpath(lin.__file__), lin.POLKIT_COMMAND, "10,20,1000"])
+
+
+# Системная шина на Python: проверяет настоящую libsystemd (Linux, CI), а без неё — порядок вызовов на подставной библиотеке
+def fake_bus(path, answer, got):
+    """Принять одно подключение: вход, Hello, затем CheckAuthorization: без окна — «нужен вопрос», с окном — answer = (is_authorized, is_challenge, детали)."""
+    listener = socket.socket(socket.AF_UNIX)
+    listener.bind(path)
+    listener.listen(1)
+
+    def text(value):
+        raw = value.encode()
+        return struct.pack("<I", len(raw)) + raw + b"\0"
+
+    def pad(raw, n):
+        return raw + b"\0" * (-len(raw) % n)
+
+    def reply(serial, signature, body, own):
+        fields = b""
+        for code, kind, value in ((5, "u", struct.pack("<I", serial)), (6, "s", text(":1.7")), (7, "s", text("org.freedesktop.DBus")),
+                                  (8, "g", bytes([len(signature)]) + signature.encode() + b"\0")):
+            fields = pad(fields, 8) + bytes([code, 1]) + kind.encode() + b"\0"
+            fields = (pad(fields, 4) if kind != "g" else fields) + value
+        return pad(struct.pack("<BBBBIII", ord("l"), 2, 0, 1, len(body), own, len(fields)) + fields, 8) + body
+
+    def serve():
+        conn, _ = listener.accept()
+        with conn, conn.makefile("rb") as f:
+            f.read(1)
+            while (line := f.readline().strip()) != b"BEGIN":
+                if line == b"AUTH EXTERNAL":
+                    conn.sendall(b"DATA\r\n")
+                elif line.startswith((b"AUTH EXTERNAL ", b"DATA")):
+                    conn.sendall(b"OK " + b"0123456789abcdef" * 2 + b"\r\n")
+                elif line == b"NEGOTIATE_UNIX_FD":
+                    conn.sendall(b"AGREE_UNIX_FD\r\n")
+                elif not line:
+                    return
+            for own in (1, 2, 3):
+                head = f.read(16)
+                if len(head) < 16:
+                    return
+                _, _, _, _, size, serial, fields = struct.unpack("<BBBBIII", head)
+                names, body = f.read(fields + -fields % 8), f.read(size)
+                if b"Hello" in names:
+                    conn.sendall(reply(serial, "s", text(":1.7"), own))
+                    continue
+                got.extend((names, body))
+                asks = struct.unpack("<I", body[-9:-5])[0]  # flags — перед пустой строкой cancellation_id
+                allowed, challenge, details = answer if asks else (0, 1, [])
+                items = b""
+                for key in details:
+                    items = pad(items, 8) + text(key)
+                    items = pad(items, 4) + text("1")
+                conn.sendall(reply(serial, "(bba{ss})", struct.pack("<III", allowed, challenge, len(items)) + b"\0" * 4 + items, own))
+            f.read(1)
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    return listener, thread
+
+
+def over_bus(answer, ask):
+    """Ответ ask() с такой шиной и то, что шина получила."""
+    folder, got = tempfile.mkdtemp(), []
+    path = os.path.join(folder, "bus")
+    listener, thread = fake_bus(path, answer, got)
+    old = os.environ.get("DBUS_SYSTEM_BUS_ADDRESS")
+    os.environ["DBUS_SYSTEM_BUS_ADDRESS"] = "unix:path=" + path
+    try:
+        return ask(), got
+    finally:
+        if old is None:
+            del os.environ["DBUS_SYSTEM_BUS_ADDRESS"]
+        else:
+            os.environ["DBUS_SYSTEM_BUS_ADDRESS"] = old
+        listener.close()
+        thread.join(2)
+
+
+class FakeSystemd:
+    """libsystemd без Linux: записывает вызовы в порядке сборки сообщения и отдаёт ответ."""
+
+    def __init__(self, answer, broken="", silent=(0, 1, [])):
+        self.calls, self.broken = [], broken
+        self.answers = [silent, answer]  # на вопрос без окна и с окном
+
+    def take(self):
+        allowed, challenge, details = self.answers.pop(0)
+        self.read = [allowed, challenge, *(x for key in details for x in (key, "1"))]
+        self.left = len(details)
+
+    def __getattr__(self, name):
+        def call(*args):
+            what = name.removeprefix("sd_bus_").removeprefix("message_")
+            if what == self.broken:
+                return -13
+            kind = args[1] if len(args) > 1 and isinstance(args[1], bytes) else None
+            if what == "call":
+                self.take()
+            if what == "append_basic":
+                p = args[2]
+                value = ctypes.cast(p, ctypes.c_char_p).value.decode() if kind == b"s" else p._obj.value
+                self.calls.append((kind.decode(), value))
+            elif what in ("open_container", "new_method_call"):
+                self.calls.append((what, *args[1 if what == "open_container" else 2:]))
+            elif what == "close_container":
+                self.calls.append(what)
+            elif what == "enter_container" and kind == b"e":
+                self.left -= 1
+                return int(self.left >= 0)
+            elif what == "read_basic":
+                value = self.read.pop(0)
+                args[2]._obj.value = value.encode() if isinstance(value, str) else value
+            return 1
+        self.__dict__[name] = call
+        return call
+
+
+CLIENT, QUESTION = (4321, 987654321012, 1000), "TG: «привет» 👍"
+ANSWERS = [((1, 0, []), lin.POLKIT_YES), ((0, 0, []), lin.POLKIT_NO), ((0, 1, []), lin.POLKIT_UNAVAILABLE), ((0, 1, ["polkit.dismissed"]), lin.POLKIT_NO),
+           ((0, 0, ["polkit.result", "polkit.dismissed"]), lin.POLKIT_NO)]
+check("polkit: ответы «можно», «нельзя», «спросить некому», «окно закрыто»", [lin.polkit_ask(QUESTION, CLIENT, FakeSystemd(a)) for a, _ in ANSWERS]
+      == [want for _, want in ANSWERS])
+fake = FakeSystemd((1, 0, []))
+lin.polkit_ask(QUESTION, CLIENT, fake)
+values = [c for c in fake.calls if c[0] in ("s", "u", "t", "i")]
+check("polkit: процесс клиента, действие, текст в details, сначала без окна, потом с окном; все контейнеры закрыты", values == [x for flags in (0, 1) for x in [
+    ("s", "unix-process"), ("s", "pid"), ("u", 4321), ("s", "start-time"), ("t", 987654321012), ("s", "uid"), ("i", 1000), ("s", lin.ACTION),
+    ("s", "text"), ("s", QUESTION), ("u", flags), ("s", "")]] and fake.calls.count("close_container") == sum(c[0] == "open_container" for c in fake.calls))
+
+
+for label, silent, want in (("разрешает без вопроса", (1, 0, []), lin.POLKIT_UNASKED), ("запрещает без вопроса", (0, 0, []), lin.POLKIT_UNAVAILABLE)):
+    fake = FakeSystemd((1, 0, []), silent=silent)
+    check(f"polkit: правило {label} — не «да», окна нет", lin.polkit_ask(QUESTION, CLIENT, fake) == want and ("u", 1) not in fake.calls)
+
+
+def main_code(ask):
+    with patched(lin, polkit_ask=ask), patched(sys, stdin=SimpleNamespace(buffer=io.BytesIO(QUESTION.encode()))), contextlib.redirect_stderr(io.StringIO()) as err:
+        return lin.polkit_main("1,2,3"), err.getvalue()
+
+
+def broken_ask(text, client):
+    return lin.Bus(FakeSystemd((1, 0, []), "open_system"))
+
+
+check("polkit: шина недоступна — «недоступно», текста вопроса в ошибке нет", main_code(broken_ask) == (lin.POLKIT_UNAVAILABLE, "polkit: PermissionError\n"))
+check("polkit: текст и клиент доходят до вопроса", main_code(lambda text, client: (text, client))[0] == (QUESTION, (1, 2, 3)))
+if sys.platform == "linux":
+    try:
+        ctypes.CDLL("libsystemd.so.0")
+        real_bus = True
+    except OSError:
+        real_bus = False
+    if real_bus:
+        results = [over_bus(a, lambda: lin.polkit_ask(QUESTION, CLIENT)) for a, _ in ANSWERS]
+        names, body = results[0][1][-2:]
+        check("polkit: настоящая libsystemd — запрос собран по описанию D-Bus, ответы разобраны", [r for r, _ in results] == [want for _, want in ANSWERS]
+              and b"(sa{sv})sa{ss}us" in names and b"CheckAuthorization" in names and QUESTION.encode() in body and lin.ACTION.encode() in body)
+    else:
+        print("SKIP polkit: нет libsystemd.so.0")
+
+
+class PeerSocket:
+    def __init__(self, uid):
+        self.uid = uid
+
+    def getsockopt(self, *_):
+        return struct.pack("3i", os.getpid(), self.uid, 0)
+
+
+with patched(lin, owner=lambda: SimpleNamespace(pw_uid=os.getuid())):
+    peer_socket = getattr(socket, "SO_PEERCRED", None)
+    if peer_socket is None:
+        socket.SO_PEERCRED = 17
+    found = lin.peer_process(PeerSocket(os.getuid()))
+    check("окно polkit: свой процесс опознан (Linux); root и чужой пользователь — нет", (found is None or found[0] == os.getpid() and found[2] == os.getuid())
+          and (found is not None or not os.path.exists("/proc/self/stat")) and lin.peer_process(PeerSocket(0)) is None
+          and lin.peer_process(PeerSocket(os.getuid() + 1)) is None)
+    if peer_socket is None:
+        del socket.SO_PEERCRED
+policy_text = (ROOT / "install" / inst.POLICY).read_text(encoding="utf-8")
+check("действие polkit: пароль каждый раз (без _keep), текст показан, спрашивать может только служба", policy_text.count(">auth_self<") == 3 and "auth_self_keep" not in policy_text
+      and "$(text)" in policy_text and "unix-user:tg-read<" in policy_text and f'id="{lin.ACTION}"' in policy_text and inst.POLICY == lin.ACTION + ".policy")
+check("режим: файл в /etc/tg-read, перезапускает root", lin.ETC + "/access" == d.ACCESS_FILE and d.ACCESS_AS_ROOT)
+
 # --- Установщик ---
 service, sock = ((ROOT / "install" / f"tg-readd.{x}.in").read_text(encoding="utf-8") for x in ("service", "socket"))
 need = ("User=tg-read", "LoadCredential=session:/etc/tg-read/session", "NoNewPrivileges=yes", "ProtectSystem=strict", "ProtectHome=yes",
@@ -196,7 +408,8 @@ rows = {r[0]: r for r in map(str.split, (ROOT / "install/python-standalone.txt")
 check("Python для Linux: x86_64 и arm64, HTTPS GitHub и sha256", all(
     rows[a][1].startswith("https://github.com/") and re.fullmatch(r"[0-9a-f]{64}", rows[a][2]) for a in ("x86_64-linux", "aarch64-linux")))
 check("файлы Linux под root входят в SHA256SUMS", {"tg_readd_linux.py", "install/install_linux.py", "install/tg-readd.service.in",
-                                                    "install/tg-readd.socket.in"} <= set(common.PYTHON_MODULE_FILES))
+                                                    "install/tg-readd.socket.in",
+                                                    "install/local.tg-read.confirm.policy"} <= set(common.PYTHON_MODULE_FILES))
 inst.write_new(tmp, "unit", b"x", 0o644)
 check("запись файла: права и содержимое", Path(tmp, "unit").read_bytes() == b"x" and os.stat(tmp + "/unit").st_mode & 0o777 == 0o644)
 with patched(inst, current_owner=lambda: 1001, check_system=lambda: None):
@@ -209,11 +422,12 @@ with patched(inst, current_owner=lambda: 1001, check_system=lambda: None):
 check("установка поверх чужой — отказ", "другого пользователя" in said)
 
 
-def place(broken=False, installed=True):
+def place(broken=False, installed=True, polkit=True):
     """place() во временных папках: (сообщение, версия на месте, юнит на месте, права ключа, вызовы systemctl)."""
     base = tempfile.mkdtemp(dir=tmp)
     root, units, etc, work = (f"{base}/{x}" for x in ("opt", "units", "etc", "work"))
-    for folder in (units, etc, work, work + "/tree"):
+    policies = base + "/polkit"
+    for folder in (units, etc, work, work + "/tree", *([policies] if polkit else [])):
         os.mkdir(folder)
     Path(work, "tree/version").write_text("new")
     if installed:
@@ -221,6 +435,8 @@ def place(broken=False, installed=True):
         Path(root, "version").write_text("old")
         for u in inst.UNITS:
             Path(units, u).write_text("old")
+        if polkit:
+            Path(policies, inst.POLICY).write_text("old")
     log = []
 
     def systemctl(*args, check=True):
@@ -231,19 +447,21 @@ def place(broken=False, installed=True):
         return SimpleNamespace(stdout="Result=exit-code\nActiveState=activating\n" if bad else "Result=success\nActiveState=inactive\n")
 
     said = ""
-    with patched(inst, ROOT=root, UNIT_DIR=units, ETC=etc, SETTLE=0, systemctl=systemctl, tool=lambda n: None), \
+    with patched(inst, ROOT=root, UNIT_DIR=units, ETC=etc, POLICY_DIR=policies, SETTLE=0, systemctl=systemctl, tool=lambda n: None), \
             patched(common, open_trusted_dir=lambda p, create_last=False: os.open(p, os.O_RDONLY)), \
             patched(inst.pwd, getpwnam=lambda n: SimpleNamespace(pw_uid=990)), contextlib.redirect_stdout(io.StringIO()):
         try:
-            inst.place(work, me, dict.fromkeys(inst.UNITS, "new"))
+            inst.place(work, me, dict.fromkeys(inst.UNITS, "new"), b"new")
         except (common.Stop, KeyboardInterrupt) as e:
             said = str(e)
             log.append("SIGINT" if signal.getsignal(signal.SIGINT) == signal.SIG_IGN else "")
         finally:
             signal.signal(signal.SIGINT, signal.default_int_handler)
+    policy.append(Path(policies, inst.POLICY).read_text() if os.path.exists(f"{policies}/{inst.POLICY}") else None)
     return said, Path(root, "version").read_text(), Path(units, inst.UNITS[1]).read_text(), os.stat(etc + "/session").st_mode & 0o777, log
 
 
+policy = []  # действие polkit после каждой установки
 got = place()
 check("установщик: новая версия на месте, пустой ключ — права 600", got[:4] == ("", "new", "new", 0o600))
 got = place(broken=True)
@@ -253,6 +471,8 @@ got = place(broken="ctrl-c")
 check("установщик: Ctrl+C при остановке службы — прежняя версия снова запущена", got[1:3] == ("old", "old") and got[4][-2:] == ["start", "SIGINT"])
 got = place(broken=True, installed=False)
 check("установщик: первая установка с упавшей службой — отказ, а не «Готово»", "не запустилась" in got[0])
+check("установщик: действие polkit поставлено; при откате возвращено прежнее, после неудачной первой установки убрано", policy == ["new", "old", "old", None])
+check("установщик: polkit нет — чтение всё равно ставится", place(polkit=False)[:3] == ("", "new", "new") and policy[-1] is None)
 
 work = tempfile.mkdtemp(dir=tmp)
 os.mkdir(work + "/repo.git")
@@ -278,6 +498,31 @@ with patched(common, run=fake_run, fetch_github=lambda *a: None, gh_token=lambda
         said = str(e)
 check("установщик: архив Python с другим sha256 — отказ до распаковки", "sha256 архива Python" in said and not os.path.exists(work + "/tree"))
 
+old_work = tempfile.mkdtemp(dir=tmp)
+os.mkdir(old_work + "/repo.git")
+
+
+def old_commit(args, **kwargs):
+    if "archive" in args:
+        import tarfile as t
+        with t.open(old_work + "/src.tar", "w") as tar:
+            for rel in (common.MANIFEST, *common.PYTHON_MODULE_FILES):
+                if rel != "tg_access.py":
+                    tar.add(ROOT / rel, rel)
+    return SimpleNamespace(stdout=b"", returncode=0)
+
+
+with patched(common, run=old_commit, fetch_github=lambda *a: None, gh_token=lambda *a: "", confirm=lambda q: True), \
+        patched(inst, ROOT=tmp + "/нет"), contextlib.redirect_stdout(io.StringIO()), \
+        patched(inst.subprocess, run=lambda *a, **k: SimpleNamespace(stdout="commit\n", returncode=0)):
+    try:
+        inst.build(old_work, me, "a" * 40, "")
+        said = ""
+    except common.Stop as e:
+        said = str(e)
+check("установщик: коммит старше установщика — понятный отказ до сборки", "нет tg_access.py" in said and "старше установщика" in said
+      and not os.path.exists(old_work + "/tree"))
+
 script = (ROOT / "install/get-linux.sh").read_text(encoding="utf-8")
 line = next(x[1:].strip() for x in script.splitlines() if x.startswith("#   /usr/bin/env"))
 check("строка установки в README и get-linux.sh одна", line in (ROOT / "README.md").read_text(encoding="utf-8"))
@@ -296,12 +541,13 @@ def probe(data, status=None, installed=True):
 run = {"running": True, "pid": os.getpid()}
 check("значок: остановленную службу не спрашивает — подключение подняло бы её", [probe(x) for x in (
     {}, {"running": False}, {"gave_up": True}, {"logged_out": True, "gave_up": True}, {"running": True, "pid": 0}, {"auth_lost_by": {"b": {}, "a": {}}})] == [
-    (("never_started", None), 0), (("stopped", None), 0), (("gave_up", None), 0), (("logged_out", None), 0), (("stopped", None), 0),
-    (("needs_login", ["a", "b"]), 0)] and probe(run, installed=False) == (("not_installed", None), 0))
+    (("never_started", None, None), 0), (("stopped", None, None), 0), (("gave_up", None, None), 0), (("logged_out", None, None), 0),
+    (("stopped", None, None), 0), (("needs_login", ["a", "b"], None), 0)] and probe(run, installed=False) == (("not_installed", None, None), 0))
 check("значок: состояния запущенной службы", [probe(run, s)[0] for s in (
-    None, {"online": True}, {"ready_at": 5}, {}, {"online": False, "last_ok": 1, "offline_since": 7},
+    None, {"online": True}, {"ready_at": 5, "access": "full"}, {"access": "write"}, {"online": False, "last_ok": 1, "offline_since": 7, "access": "admin"},
     {"online": True, "accounts": [{"name": "x", "auth_lost": {}}, {"name": "y", "auth_lost": {"at": 1}}]})] == [
-    ("silent", None), ("ready", None), ("ready", None), ("connecting", None), ("offline", 7), ("needs_login", ["y"])])
+    ("silent", None, None), ("ready", None, "read"), ("ready", None, "full"), ("connecting", None, "write"), ("offline", 7, "read"), ("needs_login", ["y"], "read")])
+check("значок: у каждого режима есть слова", set(tray.ACCESS) == set(d.tg_access.MODES))
 check("значок: у каждого состояния есть слова и картинка", all(
     os.path.exists(tray.Tray.picture(tray.icon(s, w))) and tray.title(s, None) for s in tray.TITLES for w in (True, False)))
 folder = os.path.join(tmp, "activity")

@@ -26,9 +26,10 @@ public struct ServiceStatus: Decodable, Equatable, Sendable {
     public let network: String?
     public let accounts: [Account]?
     public let authLost: AuthLost?
+    public let access: String?  // read, write или full; прежние версии службы поля не знают
 
     enum CodingKeys: String, CodingKey {
-        case started, online, network, accounts
+        case started, online, network, accounts, access
         case readyAt = "ready_at"
         case offlineSince = "offline_since"
         case lastOk = "last_ok"

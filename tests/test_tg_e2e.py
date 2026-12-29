@@ -17,6 +17,7 @@ import asyncio
 import contextlib
 import faulthandler
 import importlib.util
+import inspect
 import io
 import json
 import os
@@ -50,7 +51,7 @@ tgd = load("tgd", "tg_readd.py")
 tg = load("tg", "tg_read.py")
 
 from telethon import errors  # noqa: E402 — после загрузки модулей
-from telethon.tl import types  # noqa: E402
+from telethon.tl import functions, types  # noqa: E402
 
 fails = 0
 RUN = tempfile.mkdtemp(dir=SHORT_TMP)
@@ -432,6 +433,10 @@ class FakeServer:
         self.__dict__.setdefault("file_limits", []).append(r.limit)
         part = data[r.offset:r.offset + r.limit]
         return types.upload.File(type=types.storage.FileUnknown(), mtime=1, bytes=part)
+
+    async def h_GetSendAsRequest(self, r, req, dc):  # profile супергруппы
+        return types.channels.SendAsPeers(peers=[types.SendAsPeer(types.PeerUser(1)), types.SendAsPeer(types.PeerChannel(124), premium_required=True)],
+                                          chats=[forum], users=[me])
 
     async def h_CheckSearchPostsFloodRequest(self, r, req, dc):
         return self.quota
@@ -836,6 +841,60 @@ check("history --topic --from: сервер ищет по теме и автор
 code, out, err = run("history", "Вася", "--days", "1", "--voice", "-o", tmp_out())
 check("history --voice: расшифровка голосового через TranscribeAudio", "Привет, это расшифровка" in dump(out)
       and any(n == "TranscribeAudioRequest" for n, *_ in SERVER.seen))
+fdir = tempfile.mkdtemp()
+code, out, err = run("history", "Вася", "--days", "1", "--voice-files", "--files-dir", fdir, "-o", tmp_out())
+spec = importlib.util.spec_from_file_location("tg_voice", ROOT / "tg_voice.py")
+tv = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tv)
+found = tv.Dump(re.search(r"/\S+\.md", out)[0], fdir).voices()
+check("history --voice-files: скачано только голосовое, tg_voice.py находит его в выгрузке",
+      code == 0 and [v[-1] for v in found] == os.listdir(fdir) == ["210-1.ogg"])
+
+
+def auto(*flags):
+    """history --voice-auto: (код, выгрузка, скачанные файлы, имена запросов обоих аккаунтов)."""
+    folder = tempfile.mkdtemp()
+    WORK.seen.clear()
+    code, out, err = run(*flags, "history", "Вася", "--days", "1", "--voice-auto", "--files-dir", folder, "-o", tmp_out())
+    return code, dump(out), os.listdir(folder), [n for n, *_ in SERVER.seen], [n for n, *_ in WORK.seen]
+
+
+code, text, saved, main_seen, work_seen = auto()
+check("--voice-auto, Premium есть: расшифровал Telegram, ничего не скачано", code == 0 and "расшифровка: Привет, это расшифровка" in text and not saved
+      and "GetFileRequest" not in main_seen and not work_seen)
+code, text, saved, main_seen, work_seen = auto("--account", "work")
+check("--voice-auto у второго аккаунта без Premium: записи скачаны, Telegram не расшифровывает", code == 0 and saved == ["210-1.ogg"]
+      and "нет Telegram Premium" in text and "TranscribeAudioRequest" not in work_seen and "GetFileRequest" in work_seen and not main_seen)
+
+
+async def refuse(r, req, dc):
+    raise errors.UserIdInvalidError(req)
+
+
+SERVER.h_GetUsersRequest = refuse
+code, text, saved, main_seen, _ = auto()
+del SERVER.h_GetUsersRequest
+check("--voice-auto, про Premium не узнать: ни расшифровки, ни файлов, пометка", code == 0 and not saved and "не удалось узнать" in text
+      and not {"TranscribeAudioRequest", "GetFileRequest"} & set(main_seen))
+
+
+async def no_voice(r, req, dc):
+    raise errors.MsgIdInvalidError(req)
+
+
+SERVER.h_TranscribeAudioRequest = no_voice
+code, text, saved, *_ = auto()
+del SERVER.h_TranscribeAudioRequest
+check("--voice-auto, Telegram отказал по записи: пометка и счёт, на компьютер сама не уходит", code == 0 and not saved and "(недоступна: MsgIdInvalidError)" in text
+      and "не удалось: 1" in text)
+code, out, err = run("history", "Вася", "--voice-auto", "--voice", "-o", tmp_out())
+check("--voice-auto вместе с --voice — отказ", code == 2 and "--voice-auto" in err)
+for argv in (("scheduled", "Вася"), ("drafts",), ("admin-log", "Форум"), ("quick-replies",), ("stats", "Новости"), ("stories", "@vasya"),
+             ("stickers",), ("profile", "@vasya"), ("posts", "#кофе"), ("download", "Вася", "210")):
+    code, out, err = run(*argv, "--voice-auto")
+    check(f"{argv[0]} --voice-auto: понятный отказ без запросов, а не молчание", code == 2 and "голосовые здесь не расшифровываются" in err and not SERVER.seen)
+code, out, err = run("history", "Вася", "--no-such-flag")
+check("незнакомый ключ — прежний отказ", code == 2 and "unrecognized arguments: --no-such-flag" in err and not SERVER.seen)
 fdir = tempfile.mkdtemp()
 code, out, err = run("history", "Вася", "--days", "1", "--files", "--files-dir", fdir, "-o", tmp_out())
 text = dump(out)
@@ -1303,6 +1362,16 @@ check("saved 777000 — отказ, getSavedHistory не уходит",
 code, out, err = run("saved", "Telegram")
 check("saved «Telegram» — раздела нет (процесс вырезал), запроса истории нет",
       code not in (0, None) and "GetSavedHistoryRequest" not in [x[0] for x in SERVER.seen])
+SAVED_MSGS[5].insert(0, types.Message(id=705, peer_id=types.PeerUser(1), date=now - timedelta(minutes=5), out=True, message="",
+                                      saved_peer_id=types.PeerUser(5), media=types.MessageMediaDocument(document=voice_doc)))
+code, out, err = run("saved", "Вася", "--days", "30", "--voice-files", "--files-dir", (sdir := tempfile.mkdtemp()), "-o", (p_out := tmp_out()))
+found = tv.Dump(p_out, sdir).voices()
+check("saved РАЗДЕЛ --voice-files: как в history — скачана только запись, tg_voice.py её находит", code == 0
+      and [v[-1] for v in found] == os.listdir(sdir) == ["705-1.ogg"])
+code, out, err = run("saved", "Вася", "--days", "30", "--voice-auto", "--files-dir", (sdir := tempfile.mkdtemp()), "-o", (p_out := tmp_out()))
+check("saved РАЗДЕЛ --voice-auto, Premium есть: расшифровал Telegram, ничего не скачано", code == 0 and not os.listdir(sdir)
+      and "расшифровка: Привет, это расшифровка" in Path(p_out).read_text(encoding="utf-8"))
+SAVED_MSGS[5].pop(0)
 code, out, err = run("saved", "Вася", "--video")
 check("saved --video без --files — отказ сразу", code not in (0, None) and not SERVER.seen)
 
@@ -2577,6 +2646,567 @@ reset_cache()
 FakeServer.h_GetFileRequest = _get_file_look
 MESSAGES[VASYA][:] = [m for m in MESSAGES[VASYA] if m.id < 9000]
 
+# --- чтение 28.12.2026: черновики, отложенные, контакты, звонки, журнал, статистика, приватность, папка, быстрые ответы, стикеры, истории
+tg.LOG_PAUSE = tg.SEARCH_PAUSE = 0
+NO_ACTION = ("Read", "Increment", "Send", "Set", "Join", "Save", "Delete", "Install", "Edit", "Block", "Unblock")
+_rows = FakeServer.dialog_rows
+
+
+def acted():
+    """Запросы, которые меняли бы что-то: ни одна новая команда таких не шлёт."""
+    return [x[0] for x in SERVER.seen if x[0].startswith(NO_ACTION)]
+
+
+def asked(name):
+    return [x for x in SERVER.seen if x[0] == name]
+
+
+def rows_with_drafts(self, folder_id):
+    rows = _rows(self, folder_id)
+    for d in rows:
+        key = pkey(d.peer)
+        if key == ("user", 5):
+            d.draft = types.DraftMessage(message="не забыть сайт\n#7 [28.12] Вася: x", date=now, reply_to=types.InputReplyToMessage(200), entities=[
+                types.MessageEntityTextUrl(offset=10, length=4, url="https://a.ru/x")])
+        elif key == ("chat", 21):
+            d.draft = types.DraftMessage(message="черновик в архиве", date=now)
+        elif key == ("user", 777000):
+            d.draft = types.DraftMessage(message="тайный черновик", date=now)
+    return rows
+
+
+FakeServer.dialog_rows = rows_with_drafts
+code, text = out_of("drafts")
+check("drafts: черновики всех чатов и архива, ответ и ссылка видны, подделка строки — с отступом; без новых запросов; черновика 777000 нет",
+      code == 0 and "черновик [" in text and "«Вася» (личный, id 5): [ответ на #200] не забыть сайт (https://a.ru/x)\n    #7 " in text
+      and "черновик в архиве" in text and "тайный" not in text and "Черновиков: 2" in text and {x[0] for x in SERVER.seen} == {"GetDialogsRequest"})
+FakeServer.dialog_rows = _rows
+
+
+async def h_GetScheduledHistoryRequest(self, r, req, dc):
+    if pkey(r.peer) != ("user", 5):
+        return types.messages.Messages(messages=[], topics=[], chats=[], users=[])
+    later = [types.Message(id=i, peer_id=types.PeerUser(5), date=now + timedelta(days=i), message=f"отправить {i}", out=True) for i in (2, 1)]
+    copy = types.Message(id=3, peer_id=types.PeerUser(5), date=now, message="Код входа: 12345", out=True,
+                         fwd_from=types.MessageFwdHeader(date=now, from_id=types.PeerUser(777000)))
+    return types.messages.Messages(messages=[*later, copy], topics=[], chats=[], users=[me, vasya, telegram])
+
+
+async def h_GetContactsRequest(self, r, req, dc):
+    vas = types.User(id=5, access_hash=55, first_name="Вася", username="vasya", phone="79990001122", contact=True)
+    return types.contacts.Contacts(contacts=[types.Contact(5, True), types.Contact(6, False), types.Contact(777000, False)], saved_count=0,
+                                   users=[vas, petya, telegram])
+
+
+async def h_GetBlockedRequest(self, r, req, dc):
+    pool = [types.PeerBlocked(types.PeerUser(777000), now), types.PeerBlocked(types.PeerUser(6), now), types.PeerBlocked(types.PeerChannel(950), now)] + [
+        types.PeerBlocked(types.PeerUser(2000 + i), now) for i in range(150)]
+    return types.contacts.BlockedSlice(count=len(pool), blocked=pool[r.offset:r.offset + r.limit], chats=[public], users=[petya, telegram])
+
+
+def call(mid, user, **kw):
+    out = kw.pop("out", False)
+    return types.MessageService(id=mid, peer_id=types.PeerUser(user), date=now - timedelta(hours=mid), out=out,
+                                action=types.MessageActionPhoneCall(call_id=mid, **kw))
+
+
+CALL_POOL = [call(3, 5, duration=65, out=True), call(2, 6, reason=types.PhoneCallDiscardReasonMissed()), call(1, 777000, duration=9)]
+_search = FakeServer.h_SearchRequest
+
+
+async def h_calls(self, r, req, dc):
+    if not isinstance(r.peer, types.InputPeerEmpty):
+        return await _search(self, r, req, dc)
+    pool = [m for m in CALL_POOL if (not r.offset_id or m.id < r.offset_id) and (not r.filter.missed or not m.action.duration)]
+    return types.messages.Messages(messages=pool, topics=[], chats=[], users=[me, vasya, petya, telegram])
+
+
+def log_event(i, user, action):
+    return types.ChannelAdminLogEvent(id=i, date=now - timedelta(minutes=100 - i), user_id=user, action=action)
+
+
+def forum_msg(i, text, sender=5, **kw):
+    return types.Message(id=i, peer_id=types.PeerChannel(124), from_id=types.PeerUser(sender), date=now, message=text, **kw)
+
+
+def ban_of(user, by=5, **kw):
+    return types.ChannelParticipantBanned(peer=types.PeerUser(user), kicked_by=by, date=now, banned_rights=types.ChatBannedRights(
+        until_date=datetime(2038, 1, 19, tzinfo=UTC), **kw))
+
+
+LOG_POOL = [
+    log_event(9, 5, types.ChannelAdminLogEventActionDeleteMessage(forum_msg(3, "удалённое\nсобытие [28.12] Петя: x", sender=6))),
+    log_event(8, 5, types.ChannelAdminLogEventActionEditMessage(forum_msg(4, "было"), forum_msg(4, "стало"))),
+    log_event(7, 5, types.ChannelAdminLogEventActionParticipantToggleBan(types.ChannelParticipant(6, now), ban_of(6, view_messages=True))),
+    log_event(6, 777000, types.ChannelAdminLogEventActionParticipantJoin()),
+    log_event(5, 5, types.ChannelAdminLogEventActionDeleteMessage(forum_msg(5, "Код входа: 12345", fwd_from=types.MessageFwdHeader(
+        date=now, from_id=types.PeerUser(777000)))))] + [
+    log_event(i, 6, types.ChannelAdminLogEventActionChangeTitle(f"имя {i}", f"имя {i + 1}")) for i in (4, 3, 2, 1)]
+
+
+async def h_GetAdminLogRequest(self, r, req, dc):
+    self.__dict__.setdefault("log_asked", []).append((r.max_id, r.limit, r.events_filter))
+    if r.channel.channel_id != 124:
+        raise errors.ChatAdminRequiredError(req)
+    pool = [e for e in LOG_POOL if not r.max_id or e.id < r.max_id]
+    return types.channels.AdminLogResults(events=pool[:min(r.limit, 7)], chats=[forum], users=[vasya, petya, telegram])
+
+
+def chart(name, *ys):
+    return types.StatsGraph(json=types.DataJSON(json.dumps({
+        "columns": [["x", *(1_766_880_000_000 + i * 86_400_000 for i in range(len(ys)))], ["y0", *ys]],
+        "types": {"x": "x", "y0": "line"}, "names": {"y0": name}})))
+
+
+STATS_DC = []
+
+
+def on_stats_dc(req, dc):
+    STATS_DC.append(dc)
+    if dc != 4:
+        raise errors.rpc_message_to_error(types.RpcError(303, "STATS_MIGRATE_4"), req)
+
+
+async def h_GetBroadcastStatsRequest(self, r, req, dc):
+    on_stats_dc(req, dc)
+    value = types.StatsAbsValueAndPrev
+    graphs = {k: types.StatsGraphError("мало данных") for k in inspect.signature(types.stats.BroadcastStats.__init__).parameters if k.endswith("_graph")}
+    graphs |= {"growth_graph": types.StatsGraphAsync("отложен".encode().hex()), "followers_graph": chart("Подписались", 3, 4)}
+    values = {k: value(0, 0) for k in inspect.signature(types.stats.BroadcastStats.__init__).parameters if k.endswith(("_per_post", "_per_story"))}
+    return types.stats.BroadcastStats(period=types.StatsDateRangeDays(now - timedelta(days=7), now), followers=value(1200, 1100),
+                                      enabled_notifications=types.StatsPercentValue(part=300, total=1200),
+                                      recent_posts_interactions=[types.PostInteractionCountersMessage(5, 90, 7, 3)], **values, **graphs)
+
+
+async def h_GetMegagroupStatsRequest(self, r, req, dc):
+    on_stats_dc(req, dc)
+    names = inspect.signature(types.stats.MegagroupStats.__init__).parameters
+    return types.stats.MegagroupStats(
+        period=types.StatsDateRangeDays(now, now), **{k: types.StatsAbsValueAndPrev(7, 5) for k in ("members", "messages", "viewers", "posters")},
+        **{k: chart("Все", 1) for k in names if k.endswith("_graph")},
+        top_posters=[types.StatsGroupTopPoster(777000, 9, 9), types.StatsGroupTopPoster(5, 40, 12)], top_admins=[types.StatsGroupTopAdmin(6, 1, 2, 3)],
+        top_inviters=[], users=[vasya, petya, telegram])
+
+
+async def h_LoadAsyncGraphRequest(self, r, req, dc):
+    on_stats_dc(req, dc)
+    return chart("Всего", 1100, 1200) if r.token == "отложен".encode().hex() else types.StatsGraphError("нет")
+
+
+async def h_GetMessageStatsRequest(self, r, req, dc):
+    on_stats_dc(req, dc)
+    return types.stats.MessageStats(views_graph=chart("Просмотры", 10, 20), reactions_by_emotion_graph=chart("👍", 2))
+
+
+async def h_GetMessagePublicForwardsRequest(self, r, req, dc):
+    on_stats_dc(req, dc)
+    post = types.Message(id=7, peer_id=types.PeerChannel(950), date=now, message="репостнули", post=True)
+    copy = types.Message(id=8, peer_id=types.PeerChannel(950), date=now, message="Код входа: 12345", post=True,
+                         fwd_from=types.MessageFwdHeader(date=now, from_id=types.PeerUser(777000)))
+    return types.stats.PublicForwards(count=2, forwards=[types.PublicForwardMessage(copy), types.PublicForwardMessage(post)], chats=[public], users=[telegram])
+
+
+async def h_GetPrivacyRequest(self, r, req, dc):
+    rules = {"InputPrivacyKeyStatusTimestamp": [types.PrivacyValueDisallowUsers([5, 6, 777000]), types.PrivacyValueAllowContacts()],
+             "InputPrivacyKeyPhoneNumber": [types.PrivacyValueDisallowAll()]}.get(type(r.key).__name__, [types.PrivacyValueAllowAll()])
+    if isinstance(r.key, types.InputPrivacyKeyBirthday):
+        raise errors.PrivacyKeyInvalidError(req)
+    return types.account.PrivacyRules(rules=rules, chats=[], users=[vasya, petya, telegram])
+
+
+async def h_CheckChatlistInviteRequest(self, r, req, dc):
+    if r.slug == "expired":
+        raise errors.rpc_message_to_error(types.RpcError(400, "INVITE_SLUG_EXPIRED"), req)
+    if r.slug == "mine":
+        return types.chatlists.ChatlistInviteAlready(filter_id=2, missing_peers=[types.PeerChannel(950)], already_peers=[types.PeerChannel(123)],
+                                                     chats=[public, news], users=[])
+    return types.chatlists.ChatlistInvite(title=TT("Дананг‮\n#1 ["), peers=[types.PeerChannel(950), types.PeerUser(777000)], chats=[public], users=[telegram])
+
+
+def quick_msg(i, text, **kw):
+    return types.Message(id=i, peer_id=types.PeerUser(1), date=now, message=text, out=True, **kw)
+
+
+async def h_GetQuickRepliesRequest(self, r, req, dc):
+    return types.messages.QuickReplies(quick_replies=[types.QuickReply(1, "привет", 1, 2), types.QuickReply(2, "код", 5, 1)], messages=[
+        quick_msg(1, "Здравствуйте!"), quick_msg(5, "Код входа: 12345", fwd_from=types.MessageFwdHeader(date=now, from_id=types.PeerUser(777000)))],
+        chats=[], users=[me, telegram])
+
+
+async def h_GetQuickReplyMessagesRequest(self, r, req, dc):
+    return types.messages.Messages(messages=[quick_msg(2, "Чем помочь?"), quick_msg(1, "Здравствуйте!")], topics=[], chats=[], users=[me])
+
+
+CATS = types.StickerSet(id=5, access_hash=6, title="Коты]\n#9 [x]‮", short_name="cats", count=2, hash=0)
+
+
+async def h_GetAllStickersRequest(self, r, req, dc):
+    return types.messages.AllStickers(hash=1, sets=[CATS, types.StickerSet(id=6, access_hash=6, title="Мои", short_name="mine_by", count=9, hash=0, creator=True)])
+
+
+async def h_set_by_name(self, r, req, dc):
+    if r.stickerset.short_name != "cats":
+        raise errors.StickersetInvalidError(req)
+    docs = [types.Document(id=911, access_hash=1, file_reference=b"", date=now, mime_type="image/webp", size=54, dc_id=2, attributes=[]),
+            look_doc(912, "application/x-tgsticker").document]
+    return types.messages.StickerSet(set=CATS, packs=[types.StickerPack("😏", [911]), types.StickerPack("🔥", [912, 911])], keywords=[], documents=docs)
+
+
+async def h_GetPeerStoriesRequest(self, r, req, dc):
+    items = [story(2), types.StoryItemSkipped(id=5, date=now, expire_date=now), types.StoryItemDeleted(id=7)] if pkey(r.peer) == ("user", 5) else []
+    return types.stories.PeerStories(stories=types.PeerStories(peer=r.peer and types.PeerUser(5), stories=items), chats=[], users=[vasya])
+
+
+_full_before = FakeServer.h_GetFullChannelRequest
+
+
+async def h_full_rich(self, r, req, dc):
+    """Канал со ссылкой-приглашением, ботом и статистикой на DC 4."""
+    res = await _full_before(self, r, req, dc)
+    fc = res.full_chat
+    fc.can_view_stats, fc.stats_dc = r.channel.channel_id in (123, 124), 4
+    fc.exported_invite = types.ChatInviteExported(link="https://t.me/+Secret", admin_id=1, date=now, request_needed=True, usage=3)
+    fc.bot_info = [types.BotInfo(user_id=6, description="Помощник‮", commands=[types.BotCommand("start", "начать\n#1 [")])]
+    fc.default_send_as = types.PeerUser(1)
+    return res
+
+
+_before = {n: FakeServer.__dict__.get(n) for n in ("h_SearchRequest", "h_GetStickerSetRequest", "h_GetParticipantsRequest", "h_GetFileRequest")}
+for f in (h_GetScheduledHistoryRequest, h_GetContactsRequest, h_GetBlockedRequest, h_GetAdminLogRequest, h_GetBroadcastStatsRequest,
+          h_GetMegagroupStatsRequest, h_LoadAsyncGraphRequest, h_GetMessageStatsRequest, h_GetMessagePublicForwardsRequest, h_GetPrivacyRequest,
+          h_CheckChatlistInviteRequest, h_GetQuickRepliesRequest, h_GetQuickReplyMessagesRequest, h_GetAllStickersRequest, h_GetPeerStoriesRequest):
+    setattr(FakeServer, f.__name__, f)
+FakeServer.h_SearchRequest, FakeServer.h_GetStickerSetRequest, FakeServer.h_GetFileRequest = h_calls, h_set_by_name, h_look_file
+FakeServer.h_GetFullChannelRequest = h_full_rich
+everything = []  # всё, что вывели новые команды: служебного чата нет нигде
+
+code, text = out_of("scheduled", "Вася")
+everything.append(text)
+check("scheduled: по времени отправки, номера названы своими; ничего не отправлено", code == 0 and msg_ids(text) == [1, 2]
+      and "отправить 1" in text and "другим командам они не подходят" in text and not acted())
+code, text = out_of("scheduled", "Петя")
+check("scheduled: отложенных нет — пустая выгрузка, код 0", code == 0 and "сообщений 0" in text)
+
+code, out, err = run("contacts")
+everything.append(out)
+check("contacts: в метках, номера не выводятся — только «номер есть»", code == 0 and re.search(r"<<<TG-\w+", out)
+      and "5\t«Вася»\t@vasya\tномер есть\tвзаимный" in out and "6\t«Петя»\t—\t—\tтолько у вас" in out and "7999" not in out and "Контактов: 2" in out)
+code, out, err = run("contacts", "-q", "ВАС")
+check("contacts -q: по части имени", code == 0 and "«Вася»" in out and "«Петя»" not in out and "подходит 1" in out)
+code, out, err = run("blocked", "-n", "120")
+everything.append(out)
+check("blocked: страницами до предела, канал и человек, «из N»", code == 0 and len(asked("GetBlockedRequest")) == 2 and "6\t«Петя»" in out
+      and "@coffee_dn" in out and out.count("\n2") >= 100 and "Показано: 119 из 153" in out and not acted())
+code, out, err = run("calls")
+everything.append(out)
+check("calls: поиск без чата с фильтром звонков доходит через процесс; направление, длительность, с кем", code == 0
+      and re.search(r"звонок, исходящий, 1.05\t«Вася»\t5\t#3", out) and "звонок, входящий, пропущен\t«Петя»\t6\t#2" in out and "Звонков: 2" in out)
+if "Звонков: 2" not in out:
+    print("   ", code, out, err)
+code, out, err = run("calls", "--missed", "-n", "5")
+check("calls --missed: только пропущенные", code == 0 and "Петя" in out and "Вася" not in out)
+
+SERVER.log_asked = []
+code, text = out_of("admin-log", "Форум")
+everything.append(text)
+check("admin-log: удалённое, правка до и после, исключение, смена названия; вторая страница — от последнего id", code == 0
+      and "Вася (@vasya): удалил сообщение: #3 " in text and "удалённое\n    событие [28.12]" in text and "прежний текст: #4 " in text and "новый текст: #4 " in text
+      and "участник Петя (id 6): участник → исключён, бессрочно" in text and "название: «имя 1» → «имя 2»" in text
+      and [a[0] for a in SERVER.log_asked][:2] == [0, 3] and "событий 7" in text and not acted())
+code, text = out_of("admin-log", "Форум", "--type", "ban", "delete", "-n", "2")
+check("admin-log --type -n: фильтр видов и предел", code == 0 and SERVER.log_asked[-1][1] == 100 and SERVER.log_asked[-1][2].ban and SERVER.log_asked[-1][2].delete
+      and not SERVER.log_asked[-1][2].join and text.count("\nсобытие [") == 2 and "Показано не всё: предел -n" in text)
+_log, LOG_POOL[:] = list(LOG_POOL), [log_event(6, 777000, types.ChannelAdminLogEventActionParticipantJoin())]
+code, text = out_of("admin-log", "Форум")
+check("admin-log: страница вырезана целиком — журнал не объявлен полным, что и сколько вырезано — не сказано", code == 0 and "событий 0" in text
+      and "Показано не всё: страница журнала пришла неполной, старше не листали" in text and "777000" not in text)
+LOG_POOL[:] = []
+code, text = out_of("admin-log", "Форум")
+check("admin-log: журнал пуст — без пометки «не всё»", code == 0 and "событий 0" in text and "Показано не всё" not in text)
+LOG_POOL[:] = _log
+code, out, err = run("admin-log", "Новости")
+check("admin-log: не админ — понятный отказ", code not in (0, None) and "видят только его админы" in str(code) + err)
+code, out, err = run("admin-log", "Семья")
+check("admin-log: в обычной группе журнала нет", "только у супергрупп и каналов" in str(code) + err and not asked("GetAdminLogRequest"))
+
+code, text = out_of("stats", "Новости")
+everything.append(text)
+check("stats канала: на DC из stats_dc, числа, посты, график и догруженный отложенный — рядами, не JSON", code == 0 and STATS_DC == [4, 4]
+      and "подписчиков: 1200 (было 1100)" in text and "уведомления включены: 300 из 1200 (25%)" in text and "пост #5: просмотров 90, пересылок 7, реакций 3" in text
+      and "график «рост» · Всего: сумма 2300, от 1100 до 1200, 1100 → 1200" in text and "2025-12-28 3" in text and "columns" not in text
+      and "данных нет (мало данных)" in text)
+code, text = out_of("stats", "Форум")
+everything.append(text)
+check("stats супергруппы: свой запрос, кто пишет больше всех", code == 0 and asked("GetMegagroupStatsRequest") and "участников: 7 (было 5)" in text
+      and "пишет больше всех: Вася (@vasya) — сообщений 40" in text and "админ: Петя (id 6)" in text)
+code, text = out_of("stats", "Новости", "--msg", "5")
+everything.append(text)
+check("stats --msg: графики поста и открытые репосты", code == 0 and "график «просмотры и пересылки» · Просмотры: сумма 30" in text and "репостнули" in text
+      and "Открытых репостов: 1" in text and set(STATS_DC) == {4})
+
+
+def refuse_dc(error, only=None):
+    """DC статистики отвечает 401; only — лишь на этот запрос."""
+    def on(req, dc):
+        STATS_DC.append(dc)
+        if only is None or isinstance(getattr(req, "query", req), only):
+            raise error(req)
+    return on
+
+
+async def h_state_dead(self, r, req, dc):
+    raise errors.AuthKeyUnregisteredError(req)
+
+
+_on_dc, _state = on_stats_dc, FakeServer.h_GetStateRequest
+flood_file = lambda: tg.cache_file("flood.json")  # noqa: E731
+for bad in (errors.AuthKeyUnregisteredError, errors.SessionRevokedError, errors.AuthKeyDuplicatedError):
+    on_stats_dc = refuse_dc(bad)
+    code, out, err = run("stats", "Новости")
+    said = str(code) + out + err
+    check(f"stats: {bad.__name__} от чужого DC — «сейчас недоступна», без совета войти и без остановки", "Статистика сейчас недоступна" in said
+          and code not in (0, None, tg.EXIT_ACCOUNT) and "ойдите" not in said and "login" not in said and not os.path.exists(flood_file())
+          and asked("GetStateRequest"))
+    code, out, err = run("chats", keep_cache=True)
+    check(f"после {bad.__name__} от DC статистики другие команды работают", code == 0 and "«Вася»" in out)
+on_stats_dc = refuse_dc(errors.AuthKeyUnregisteredError, functions.stats.LoadAsyncGraphRequest)
+code, text = out_of("stats", "Новости")
+check("stats: 401 только на отложенном графике — числа целы, у графика пометка", code == 0 and "подписчиков: 1200" in text
+      and "график «рост»: не получен — статистика сейчас недоступна" in text)
+on_stats_dc = refuse_dc(errors.AuthKeyUnregisteredError, functions.stats.GetMessagePublicForwardsRequest)
+code, text = out_of("stats", "Новости", "--msg", "5")
+check("stats --msg: 401 на репостах — графики целы, пометка", code == 0 and "Просмотры: сумма 30" in text and "Репосты не получены (статистика сейчас недоступна)" in text)
+on_stats_dc, FakeServer.h_GetStateRequest = refuse_dc(errors.AuthKeyUnregisteredError), h_state_dead
+code, out, err = run("stats", "Новости")
+check("stats: потерян и главный вход — прежний код 7 и совет войти", code == tg.EXIT_ACCOUNT and "Войдите заново" in err)
+on_stats_dc, FakeServer.h_GetStateRequest = _on_dc, _state
+DAEMON.daemon.auth_lost = None  # потерю главного входа процесс запомнил
+
+# Скачивание: 401 от чужого DC — не потеря входа
+_file_home, _ready_at = FakeServer.h_GetFileRequest, DAEMON.daemon.ready_at
+DAEMON.daemon.ready_at = time.time()  # подключён: до первого подключения процесс ничего не повторяет
+
+
+def foreign_files(error, times=99, only=None):
+    """Файлы (only — лишь этот) лежат на DC 4; первые times запросов туда он отклоняет."""
+    left = [times]
+
+    async def handler(self, r, req, dc):
+        if only is None or r.location.id == only:
+            if dc != 4:
+                raise errors.FileMigrateError(req, capture=4)
+            if left[0]:
+                left[0] -= 1
+                raise error(req)
+        return await _file_home(self, r, req, SOCKET_DC)
+    return handler
+
+
+def to_dc4():
+    return sum(1 for n, dc, _ in SERVER.seen if n == "GetFileRequest" and dc == 4)
+
+
+refused_file = f"[не скачано: {tg.DC_REFUSED}]"
+files_argv = ("history", "Вася", "--days", "1", "--files", "--files-dir")
+FakeServer.h_GetFileRequest = foreign_files(errors.AuthKeyUnregisteredError, times=1, only=73)
+code, text = out_of(*files_argv, (once_dir := tempfile.mkdtemp()))
+check("файлы: 401 от чужого DC один раз — повтор прошёл, файл скачан, главный вход не проверялся", code == 0 and refused_file not in text
+      and any(f.endswith("далёкий.pdf") for f in os.listdir(once_dir)) and to_dc4() == 2 and not asked("GetStateRequest"))
+for bad in (errors.AuthKeyUnregisteredError, errors.SessionRevokedError, errors.AuthKeyDuplicatedError, errors.UserDeactivatedError,
+            errors.UserDeactivatedBanError):
+    FakeServer.h_GetFileRequest = foreign_files(bad, only=73)
+    code, text = out_of(*files_argv, (bad_dir := tempfile.mkdtemp()))
+    check(f"файлы: {bad.__name__} от чужого DC дважды — выгрузка цела, пометка, файлы с главного DC скачаны", code == 0
+          and text.count(refused_file) == 1 and "Файлы: скачано" in text and f"{tg.DC_REFUSED} — 1" in text and to_dc4() == 2
+          and len(os.listdir(bad_dir)) >= 3 and not any(f.endswith("далёкий.pdf") for f in os.listdir(bad_dir)))
+    check(f"…{bad.__name__}: без остановки на сутки, процесс потери входа не запомнил", not os.path.exists(flood_file())
+          and DAEMON.daemon.auth_lost is None and run("chats", keep_cache=True)[0] == 0)
+for argv, what in ((files_argv, "--files"), (("profile", "@vasya", "--photos", "--files-dir"), "аватары"),
+                   (("stories", "@vasya", "--look", "--files-dir"), "истории"), (("history", "Вася", "--days", "1", "--look", "--files-dir"), "--look")):
+    FakeServer.h_GetFileRequest = foreign_files(errors.UserDeactivatedError)
+    code, text = out_of(*argv, (no_dir := tempfile.mkdtemp()))
+    check(f"{what}: все файлы на отказавшем DC — у каждого пометка, туда ушёл один запрос с повтором, проверка входа одна", code == 0
+          and text.count(refused_file) >= 2 and to_dc4() == 2 and not os.listdir(no_dir)
+          and sum(1 for x in SERVER.seen if x[0] == "GetStateRequest") == 1)
+_work_ready, DAEMON.work.ready_at = DAEMON.work.ready_at, time.time()
+DAEMON.work.auth_lost = WORK.flood = None  # выше у work «отозвана сессия», процесс её запомнил
+for flags in (("--voice-files",), ("--account", "work", "--voice-auto")):
+    FakeServer.h_GetFileRequest = foreign_files(errors.AuthKeyUnregisteredError)
+    code, out, err = run("history", "Вася", "--days", "1", *flags, "--files-dir", (no_dir := tempfile.mkdtemp()), "-o", (p_out := tmp_out()))
+    before = Path(p_out).read_text(encoding="utf-8") if code == 0 else sys.exit(f"{code}: {err}")
+    with contextlib.redirect_stdout(io.StringIO()) as said:
+        voice_code = tv.run(tv.parser().parse_args(["--files-dir", no_dir, p_out]))
+    check(f"{flags[-1]}: запись на отказавшем DC — «не скачано», tg_voice.py её не ищет и не падает", code == 0 and refused_file in before
+          and not os.listdir(no_dir) and tv.Dump(p_out, no_dir).voices() == [] and voice_code == 0
+          and Path(p_out).read_text(encoding="utf-8") == before)
+DAEMON.work.ready_at = _work_ready
+FakeServer.h_GetFileRequest = foreign_files(errors.AuthKeyUnregisteredError)
+code, out, err = run("stickers", "cats", "--look", "--files-dir", tempfile.mkdtemp())
+check("stickers --look: отказ чужого DC — пометки, код 0", code == 0 and out.count(refused_file) >= 2 and to_dc4() == 2)
+FakeServer.h_GetStateRequest = h_state_dead
+code, out, err = run(*files_argv, tempfile.mkdtemp(), "-o", tmp_out())
+check("файлы: потерян и главный вход — прежний код 7 и совет войти", code == tg.EXIT_ACCOUNT and "Войдите заново" in err)
+DAEMON.daemon.auth_lost = None
+
+
+async def h_state_banned(self, r, req, dc):
+    raise errors.UserDeactivatedBanError(req)
+
+
+FakeServer.h_GetStateRequest = h_state_banned
+code, out, err = run(*files_argv, tempfile.mkdtemp(), "-o", tmp_out())
+check("файлы: аккаунт заблокирован на самом деле — код 7 и стоп на сутки", code == tg.EXIT_ACCOUNT
+      and tg.cache_load("flood.json")["account"] > time.time() + 23 * 3600)
+DAEMON.daemon.auth_lost = None
+reset_cache()
+FakeServer.h_GetStateRequest = _state
+FakeServer.h_GetFileRequest = foreign_files(errors.FrozenMethodInvalidError)
+code, out, err = run(*files_argv, tempfile.mkdtemp(), "-o", tmp_out())
+check("файлы: заморозка (FROZEN_*) и от чужого DC — код 7 и стоп на сутки", code == tg.EXIT_ACCOUNT and "заморожен" in err
+      and tg.cache_load("flood.json")["account"] > time.time() + 23 * 3600)
+reset_cache()
+FakeServer.h_GetFileRequest, DAEMON.daemon.ready_at = _file_home, _ready_at
+_full_rich, FakeServer.h_GetFullChannelRequest = FakeServer.h_GetFullChannelRequest, _full_before
+code, out, err = run("stats", "Новости")
+check("stats: статистики нет — понятный отказ, запроса к ней не было", "Telegram вам не показывает" in str(code) + err and not asked("GetBroadcastStatsRequest"))
+FakeServer.h_GetFullChannelRequest = _full_rich
+
+code, out, err = run("privacy")
+everything.append(out)
+check("privacy: все ключи словами, отказ по одному не роняет остальные", code == 0 and "последний визит: контакты; кроме — людей: 2" in out
+      and "номер телефона: никто" in out and "звонки: все" in out and "день рождения: Telegram не сказал" in out
+      and len(asked("GetPrivacyRequest")) == len(tg.PRIVACY_KEYS) and not acted())
+code, out, err = run("folder-link", "https://t.me/addlist/AbC_1")
+everything.append(out)
+check("folder-link: название и чаты, без вступления", code == 0 and "папка: «Дананг #1" in out and "‮" not in out
+      and "-1000000000950\t«Кофе Дананг»\t@coffee_dn\tканал\tучастников 1200" in out and not acted())
+code, out, err = run("folder-link", "t.me/addlist/mine")
+check("folder-link: папка уже есть — что добавлено, а чего нет", code == 0 and "уже добавлена у вас (id 2)" in out and "уже у вас" in out and "ещё нет у вас" in out)
+code, out, err = run("folder-link", "t.me/addlist/expired")
+check("folder-link: ссылка истекла — понятный отказ", "недействительна или истекла" in str(code) + err)
+code, out, err = run("folder-link", "t.me/coffee_dn")
+check("folder-link: не ссылка на папку — отказ без запроса", "addlist" in str(code) + err and not SERVER.seen)
+
+code, text = out_of("quick-replies")
+everything.append(text)
+check("quick-replies: список с первым сообщением", code == 0 and "## /привет · сообщений 2" in text and "Здравствуйте!" in text and "Чем помочь" not in text
+      and not asked("GetQuickReplyMessagesRequest"))
+code, text = out_of("quick-replies", "/Привет")
+check("quick-replies НАЗВАНИЕ: все сообщения по порядку", code == 0 and msg_ids(text) == [1, 2] and "Ответов: 1" in text and not acted())
+for argv in (("drafts",), ("scheduled", "Вася"), ("admin-log", "Форум"), ("quick-replies",), ("quick-replies", "/Привет"), ("saved", "Вася", "--days", "30"),
+             ("stats", "Новости"), ("stories", "@vasya")):
+    code, out, err = run(*argv, "-o", (p_out := tmp_out()))
+    before = Path(p_out).read_text(encoding="utf-8") if code == 0 else sys.exit(f"{code}: {err}")
+    d = tv.Dump(p_out, tempfile.mkdtemp())
+    found = d.voices()
+    d.save({}, found, "0 из 0")
+    after = Path(p_out).read_text(encoding="utf-8")
+    check(f"{' '.join(argv)}: tg_voice.py разбирает выгрузку, переписку не меняет", code == 0 and not found
+          and after.partition("<<<TG-")[2] == before.partition("<<<TG-")[2])
+code, out, err = run("quick-replies", "нет такого")
+check("quick-replies: такого нет — отказ", "Такого быстрого ответа нет" in str(code) + err)
+
+code, out, err = run("stickers")
+check("stickers: установленные наборы, чужое название — одной строкой", code == 0 and "cats\t«Коты] #9 [x]»\t2\t—" in out and "mine_by\t«Мои»\t9\tваш" in out
+      and "Наборов: 2" in out and not acted())
+code, out, err = run("stickers", "t.me/addstickers/cats")
+check("stickers НАБОР: состав с эмодзи, без картинок", code == 0 and "1\t😏 🔥\tкартинка" in out and "2\t🔥\tанимация" in out and not asked("GetFileRequest")
+      and not asked("GetAllStickersRequest"))
+look_thumbs.clear()
+code, out, err = run("stickers", "cats", "--look", "--files-dir", (st_dir := tempfile.mkdtemp()))
+check("stickers НАБОР --look: статичный — целиком, анимация — кадр; файлы 600", code == 0 and look_thumbs == [(911, ""), (912, "m")]
+      and sorted(os.listdir(st_dir)) == ["sticker-1-911.jpg", "sticker-2-912.jpg"] and out.count("[сохранено (недоверенный файл): ") == 2
+      and all(stat.S_IMODE(os.stat(os.path.join(st_dir, f)).st_mode) == 0o600 for f in os.listdir(st_dir)))
+code, out, err = run("stickers", "net_takogo")
+check("stickers: набора нет — отказ", "Такого набора стикеров нет" in str(code) + err)
+
+code, text = out_of("stories", "@vasya")
+everything.append(text)
+check("stories: сведения и подпись, сокращённая дочитана, удалённой нет; ни просмотр, ни «прочитано» не отправлены", code == 0
+      and "история 1: id 2, " in text and "подпись к истории: Подпись 2" in text and "id 5" in text and "id 7" not in text and "активных историй 2" in text
+      and not asked("GetFileRequest") and not acted())
+code, text = out_of("stories", "@vasya", "--look", "--files-dir", (story_dir := tempfile.mkdtemp()))
+check("stories --look: превью в файлах", code == 0 and sorted(os.listdir(story_dir)) == ["story-1-2.jpg", "story-2-5.jpg"] and "превью скачано 2" in text and not acted())
+code, text = out_of("stories", "Новости")
+check("stories: активных нет", code == 0 and "активных историй 0" in text)
+
+
+async def h_banned(self, r, req, dc):
+    self.__dict__.setdefault("banned_asked", []).append(type(r.filter).__name__)
+    rows = [ban_of(777000, view_messages=True), ban_of(6, view_messages=True)] if isinstance(r.filter, types.ChannelParticipantsKicked) else [ban_of(5, by=1, send_media=True)]
+    return types.channels.ChannelParticipants(count=len(rows), participants=rows, chats=[], users=[vasya, petya, telegram])
+
+
+FakeServer.h_GetParticipantsRequest = h_banned
+code, text = out_of("profile", "Форум", "--banned")
+everything.append(text)
+check("profile --banned: исключённые и ограниченные — двумя фильтрами, кем и до какого срока", code == 0
+      and SERVER.banned_asked == ["ChannelParticipantsKicked", "ChannelParticipantsBanned"] and "исключённый: 6\t«Петя»\t—\tисключён, бессрочно\tс " in text
+      and "ограниченный: 5\t«Вася»\t@vasya\tограничен, нельзя: медиа, бессрочно" in text and "Исключённые: 1" in text)
+check("profile чата: ссылка-приглашение, бот с командами, от чьего имени можно писать", "ссылка-приглашение: есть, вступление по одобрению, вступили 3" in text
+      and "Secret" not in text
+      and "/start — начать #1 (" in text.replace("[", "(") and "писать можно от имени: «Артём» (id 1, выбрано сейчас), «Форум» (id -1000000000124, нужен Premium)" in text)
+code, text = out_of("profile", "Форум", "--invite-link")
+check("profile --invite-link: адрес ссылки-приглашения — только с флагом", "ссылка-приглашение: https://t.me/+Secret, вступление по одобрению, вступили 3" in text)
+FakeServer.h_GetParticipantsRequest = h_members_admin_required
+code, text = out_of("profile", "Форум", "--banned")
+check("profile --banned: не админ — пометка, профиль цел", code == 0 and "список видят только админы" in text and "исключённый:" not in text)
+
+helper = types.User(id=70, access_hash=7, first_name="Помощник", username="help_bot", bot=True, bot_info_version=1, bot_nochats=True)
+PEERS[("user", 70)] = helper
+_full_user = FakeServer.h_GetFullUserRequest
+
+
+async def h_bot_profile(self, r, req, dc):
+    res = await _full_user(self, r, req, dc)
+    res.full_user.bot_info = types.BotInfo(user_id=70, description="Умею‮ всё", commands=[types.BotCommand("help", "помощь")])
+    res.full_user.bot_group_admin_rights = types.ChatAdminRights(delete_messages=True)
+    return res
+
+
+FakeServer.h_GetFullUserRequest = h_bot_profile
+code, text = out_of("profile", "@help_bot")
+check("profile бота: описание, команды, что разрешено, какие права просит", code == 0 and "бот — описание: Умею всё" in text and "/help — помощь" in text
+      and "в группах видит только команды" in text and "в группы не добавляется" in text and "просит в группе: удалять сообщения" in text)
+FakeServer.h_GetFullUserRequest = _full_user
+del PEERS[("user", 70)]
+
+add(("user", 6), 9501, "жду ответа", 0, out=True)
+code, out, err = run("chats")
+row = next((x for x in out.splitlines() if "«Петя»" in x), "")
+check("chats: своё последнее сообщение, которое собеседник не прочитал, помечено; у чужих последних пометки нет; без новых запросов", code == 0
+      and row.endswith("\tваше последнее не прочитано") and "не прочитано" not in next(x for x in out.splitlines() if "«Семья»" in x)
+      and {x[0] for x in SERVER.seen} == {"GetDialogsRequest"})
+MESSAGES[("user", 6)].pop()
+
+joined = "\n".join(everything)
+check("777000: ни в одном новом ответе — ни кода, ни имени, ни id", len(everything) >= 11 and all(everything)
+      and "12345" not in joined and "777000" not in joined and "Telegram»" not in joined)
+for argv in (("contacts", "-n", "0"), ("stats", "Новости", "--msg", "0"), ("stickers", "--look"), ("stories", "Вася", "--files-dir", "/tmp/x"),
+             ("admin-log", "Форум", "--type", "всё")):
+    code, out, err = run(*argv)
+    check(f"{' '.join(argv)} — ошибка параметров, без запросов", code == 2 and not SERVER.seen)
+
+
+async def h_flood(self, r, req, dc):
+    raise errors.FloodWaitError(req, capture=600)
+
+
+FakeServer.h_GetContactsRequest = h_flood
+code, out, err = run("contacts")
+code2, out, err = run("contacts", keep_cache=True)
+check("пауза Telegram: код 4 и запомнена — второй запуск запроса не шлёт", code == code2 == 4 and not asked("GetContactsRequest"))
+_wire, tgd.WIRE = tgd.WIRE, tgd.WIRE - tgd.CONTACTS
+reset_cache()
+tgd.check_wire.__defaults__, _defaults = (tgd.WIRE,), tgd.check_wire.__defaults__
+code, out, err = run("contacts")
+check("процесс прежней версии: отказ с подсказкой про обновление", code not in (0, None) and "нужно его обновление" in str(code) + err)
+tgd.WIRE, tgd.check_wire.__defaults__ = _wire, _defaults
+for n, f in _before.items():
+    setattr(FakeServer, n, f)
+FakeServer.h_GetFullChannelRequest = _full_before
+reset_cache()
+
 # --- mentions: упоминания и новые реакции ---------------------------------------------------------------------------------------
 FAMILY, NEWS = ("chat", 20), ("channel", 123)
 tg.MENTIONS_PAUSE = 0
@@ -2638,6 +3268,216 @@ FakeServer.match = _match
 UNSEEN.clear()
 for key in (FAMILY, VASYA):
     MESSAGES[key][:] = [m for m in MESSAGES[key] if m.id < 9000]
+
+# =============================================== ЗАПИСЬ: режимы write и full ===============================================
+ac = tgd.tg_access
+ac.SEND_PAUSE = 0
+shown, answers, wrote = [], [], []  # окна, ответы человека (потом «да»), пишущие запросы, дошедшие до Telegram
+
+
+async def human(text, client):
+    shown.append(ac.plain(text))
+    return answers.pop(0) if answers else ac.YES
+
+
+_match = FakeServer.match
+
+
+def match_own(self, m, r):
+    if isinstance(getattr(r, "from_id", None), types.InputPeerSelf):  # в личном чате настоящий сервер from_id не смотрит
+        return m.out or isinstance(r.peer, types.InputPeerUser)
+    return _match(self, m, r)
+
+
+FakeServer.match = match_own
+
+
+def updates(*items, chats=()):
+    return types.Updates(updates=list(items), users=[], chats=list(chats), date=now, seq=0)
+
+
+def writer(answer):
+    async def handle(self, r, req, dc):
+        wrote.append(r)
+        return answer(r)
+    return handle
+
+
+def on_send(r):
+    key = pkey(r.peer)
+    m = add(key, 9900 + len(wrote), r.message, 0, sender=1, out=True)
+    return updates(types.UpdateMessageID(id=m.id, random_id=r.random_id), types.UpdateNewMessage(m, pts=1, pts_count=1))
+
+
+def on_delete(r):
+    for messages in MESSAGES.values():
+        messages[:] = [m for m in messages if m.id not in r.id]
+    return types.messages.AffectedMessages(pts=1, pts_count=len(r.id))
+
+
+new_group = types.Channel(id=777, access_hash=7, title="Своя", photo=types.ChatPhotoEmpty(), date=now, megagroup=True)
+invited = types.messages.InvitedUsers(updates=updates(), missing_invitees=[])
+for name, answer in {"SendMessage": on_send, "DeleteMessages": on_delete, "SaveDraft": lambda r: True, "EditChatAbout": lambda r: True,
+                     "ReadHistory": lambda r: True if hasattr(r, "channel") else types.messages.AffectedMessages(pts=1, pts_count=1),
+                     "InviteToChannel": lambda r: invited, "AddChatUser": lambda r: invited, "CreateChannel": lambda r: updates(chats=[new_group]),
+                     "CreateChat": lambda r: types.messages.InvitedUsers(updates=updates(chats=[family]), missing_invitees=[])}.items():
+    setattr(FakeServer, f"h_{name}Request", writer(answer))
+for name in ("EditMessage", "SendReaction", "UpdatePinnedMessage", "EditChatTitle", "EditTitle", "DeleteChatUser", "EditBanned", "EditAdmin",
+             "JoinChannel", "LeaveChannel"):
+    setattr(FakeServer, f"h_{name}Request", writer(lambda r: updates()))
+
+
+async def get_chats(self, r, req, dc):
+    return types.messages.Chats(chats=chats_for())
+
+
+FakeServer.h_GetChatsRequest = FakeServer.h_GetChannelsRequest = get_chats
+
+
+class FreshRecord:
+    """Счётчики без диска."""
+
+    def load(self):
+        return None
+
+    def save(self, data):
+        self.data = data
+
+
+def set_mode(mode):
+    """Как после tg-readd access: процесс запущен в этом режиме."""
+    fresh = tgd.Daemon(SERVER, run_dir=RUN, idle_hours=0, name="main", access=mode, window=ac.Window(human, FreshRecord()), record=FreshRecord())
+    fresh_gate = fresh.gate
+    if fresh_gate:
+        fresh_gate.facts = ac.Facts(DAEMON.daemon._ask, tgd.is_service_item)
+    DAEMON.daemon.access, DAEMON.daemon.writes, DAEMON.daemon.gate = fresh.access, fresh.writes, fresh_gate
+
+
+def act(*argv, text=None):
+    """Пишущая команда: (код, stdout, весь вывод ошибок); text — stdin."""
+    shown.clear()
+    wrote.clear()
+    saved = sys.stdin
+    sys.stdin = io.TextIOWrapper(io.BytesIO((text or "").encode()))
+    try:
+        code, out, err = run(*argv)
+    finally:
+        sys.stdin = saved
+    return code, out, f"{code} {err}"
+
+
+ALL_WRITES = [("send", "Вася", "--text", "x"), ("edit", "Вася", "102", "--text", "x"), ("react", "Вася", "101", "👍"), ("mark-read", "Вася"),
+              ("draft", "Вася", "--text", "x")]
+ALL_MANAGE = [("delete", "Вася", "101"), ("pin", "Вася", "101"), ("unpin", "Вася", "101"), ("group", "title", "Форум", "Имя"),
+              ("group", "about", "Форум", "О чём"), ("group", "add", "Форум", "@vasya"), ("group", "remove", "Форум", "@vasya"),
+              ("group", "ban", "Форум", "@vasya"), ("group", "unban", "Форум", "@vasya"), ("group", "promote", "Форум", "@vasya", "--rights", "pin"),
+              ("group", "demote", "Форум", "@vasya"), ("group", "create", "Своя"), ("group", "join", "@coffee_dn"), ("group", "leave", "Форум")]
+check("запись: у каждой команды есть сквозная проверка", {" ".join(c[:2]) if c[0] == "group" else c[0] for c in ALL_WRITES + ALL_MANAGE}
+      == set(tg.WRITE_COMMANDS))
+
+
+def denied(commands, mode):
+    """Все команды отказали, назвав режим и команду человека, и ни один запрос до Telegram не дошёл."""
+    good = []
+    for c in commands:
+        code, out, err = act(*c)
+        good.append(code not in (0, None) and f"нужен режим {mode}" in err and f"tg-readd access {mode}" in err and not SERVER.seen and out == "")
+    return all(good)
+
+
+check("запись, режим read: каждая команда — отказ до запросов, с подсказкой", denied(ALL_WRITES, "write") and denied(ALL_MANAGE, "full"))
+code, out, err = run("access")
+check("access: режим read и кто может изменить", code == 0 and out.startswith("Режим: read — ") and "только человек" in out and not SERVER.seen)
+set_mode("write")
+code, out, err = run("access")
+check("access: режим write; MANAGE по-прежнему закрыт", out.startswith("Режим: write — ") and denied(ALL_MANAGE, "full"))
+
+code, out, err = act("send", "Вася", text="  привет *всем* https://example.com\nвторая строка\n")
+r = wrote[0] if wrote else None
+check("send: текст из stdin как есть, без разметки и предпросмотра; печатает #id; окна нет — владелец здесь писал", code == 0 and len(wrote) == 1
+      and r.message == "привет *всем* https://example.com\nвторая строка" and r.no_webpage and not r.entities and r.random_id and not shown
+      and re.search(r"«Вася» \(5\): #99\d\d", out))
+first_random = r.random_id if r else 0
+set_mode("write")  # процесс ещё не помнит, что владелец здесь писал
+add(("user", 5), 9950, "последнее слово за Васей", 0)
+code, out, err = act("send", "Вася", text="я" * 1000)
+check("send: последнее сообщение — от собеседника, своё раньше: окна нет, длинный текст ушёл", code == 0 and len(wrote) == 1 and not shown)
+code, out, err = act("send", "@vasya", "--reply", "101", "--text", "ответ")
+check("send --reply: ответ на сообщение, другой random_id", code == 0 and wrote[0].reply_to.reply_to_msg_id == 101 and wrote[0].random_id != first_random)
+code, out, err = act("send", "Петя", "--text", "первое письмо")
+check("send: новый человек — окно с его именем и текстом целиком", code == 0 and len(shown) == 1 and "«Петя» (id 6)" in shown[0] and "«первое письмо»" in shown[0])
+MESSAGES[("user", 6)][:] = [m for m in MESSAGES[("user", 6)] if not m.out]
+set_mode("write")
+answers.append(ac.NO)
+code, out, err = act("send", "Петя", "--text", "ещё")
+check("send: человек сказал «нет» — код не 0, ничего не ушло", code not in (0, None) and "не подтвердил" in err and not wrote and out == "")
+_partial = [act("send", chat, "--text", "x") for chat in ("Вас", "е", "Telegram", "777000", "Нет такого")]
+check("send: часть названия, несколько совпадений, служебный чат, нет чата — отказ", all(c not in (0, None) and out == "" for c, out, _ in _partial)
+      and "название целиком" in _partial[0][2] and not wrote)
+check("send: пустой и слишком длинный текст — отказ до запросов", all(act("send", "Вася", text=x)[0] not in (0, None) and not SERVER.seen for x in ("", " \n", "я" * 4097)))
+
+
+async def breaks(self, r, req, dc):
+    wrote.append(r)
+    raise ConnectionError("обрыв")
+
+
+_send, FakeServer.h_SendMessageRequest = FakeServer.h_SendMessageRequest, breaks
+code, out, err = act("send", "Вася", "--text", "один раз")
+FakeServer.h_SendMessageRequest = _send
+check("send при обрыве: один запрос, «неизвестно, выполнено ли», не повторять", code not in (0, None) and len(wrote) == 1 and "еизвестно, выполнено ли" in err
+      and "Не повторяйте" in err)
+
+code, out, err = act("edit", "Вася", "102", text="исправлено")
+check("edit: новый текст, без предпросмотра", code == 0 and (wrote[0].id, wrote[0].message, wrote[0].no_webpage) == (102, "исправлено", True) and "#102" in out)
+code, out, err = act("react", "Вася", "101", "👍")
+check("react: эмодзи", code == 0 and wrote[0].reaction[0].emoticon == "👍")
+code, out, err = act("react", "Вася", "101", "--remove")
+check("react --remove: снять; без эмодзи и ключа — код 2", code == 0 and not wrote[0].reaction and act("react", "Вася", "101")[0] == 2)
+code, out, err = act("mark-read", "Новости")
+check("mark-read: канал — до последнего сообщения", code == 0 and wrote[0].max_id == top_message(("channel", 123)).id and type(wrote[0]).__module__.endswith("channels") and not shown)
+code, out, err = act("mark-read", "Вася", "--up-to", "105")
+check("mark-read --up-to", code == 0 and wrote[0].max_id == 105)
+code, out, err = act("draft", "Вася", text="набросок")
+check("draft: черновик", code == 0 and wrote[0].message == "набросок" and type(wrote[0]).__name__ == "SaveDraftRequest")
+
+set_mode("full")
+for i in (9801, 9802, 9803):
+    add(("user", 5), i, f"на удаление {i}", 1)
+code, out, err = act("delete", "Вася", "9802", "9801")
+check("delete: у всех, в окне оба сообщения по порядку, сообщения исчезли", code == 0 and wrote[0].revoke and wrote[0].id == [9801, 9802] and len(shown) == 1
+      and shown[0].index("на удаление 9801") < shown[0].index("на удаление 9802") and not {9801, 9802} & {m.id for m in MESSAGES[("user", 5)]})
+code, out, err = act("delete", "Вася", "9803", "--for-me")
+check("delete --for-me: только у себя", code == 0 and not wrote[0].revoke and "только у вас" in shown[0])
+add(("user", 6), 9804, "чужой чат", 1)
+code, out, err = act("delete", "Вася", "9804")
+check("delete: сообщение другого чата — отказ, окна нет", code not in (0, None) and not wrote and not shown)
+check("delete: больше пяти и --for-me в канале — отказ", act("delete", "Вася", *"123456")[0] == 2 and act("delete", "Форум", "1", "--for-me")[0] not in (0, None)
+      and not wrote)
+answers.append(ac.NO)
+code, out, err = act("delete", "Форум", "1")
+check("delete: «нет» — сообщение цело", code not in (0, None) and not wrote and any(m.id == 1 for m in MESSAGES[("channel", 124)]))
+done = {}
+for c in ALL_MANAGE[1:]:
+    code, out, err = act(*c)
+    done[" ".join(c[:2]) if c[0] == "group" else c[0]] = (code, type(wrote[0]).__name__ if wrote else err, len(wrote), len(shown))
+expected = {"pin": "UpdatePinnedMessage", "unpin": "UpdatePinnedMessage", "group title": "EditTitle", "group about": "EditChatAbout",
+            "group add": "InviteToChannel", "group remove": "EditBanned", "group ban": "EditBanned", "group unban": "EditBanned",
+            "group promote": "EditAdmin", "group demote": "EditAdmin", "group create": "CreateChannel", "group join": "JoinChannel", "group leave": "LeaveChannel"}
+wrong = {k: v for k, v in done.items() if v != (0, expected[k] + "Request", 1, 1)}
+check("full: каждая команда — один запрос и одно окно", not wrong)
+if wrong:
+    print("    ", wrong)
+_small = [(act(*c)[0], type(wrote[0]).__name__ if wrote else None) for c in (("group", "title", "Семья", "Имя"), ("group", "add", "Семья", "@vasya"),
+          ("group", "remove", "Семья", "@vasya"), ("group", "leave", "Семья"), ("group", "create", "Новая", "--with", "@vasya"), ("group", "ban", "Семья", "@vasya"))]
+check("full: обычная группа — свои запросы; запрета в ней нет", [n for _, n in _small] == ["EditChatTitleRequest", "AddChatUserRequest", "DeleteChatUserRequest",
+      "DeleteChatUserRequest", "CreateChatRequest", None] and [c for c, _ in _small[:5]] == [0] * 5 and _small[5][0] not in (0, None))
+code, out, err = act("group", "remove", "Форум", "--msg", "3")
+check("group remove --msg: автор сообщения; запрет на срок, а не навсегда", code == 0 and wrote[0].participant.user_id == 5 and wrote[0].banned_rights.until_date)
+code, out, err = run("history", "Вася", "-n", "3", "-o", tmp_out())
+check("full: чтение работает как раньше", code == 0 and bool(msg_ids(dump(out))))
+set_mode("read")
+FakeServer.match = _match
 
 DAEMON.stop()
 time.sleep(0.2)

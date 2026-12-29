@@ -25,7 +25,7 @@
             ]
             let reading = Reading(pid: 4, cmd: "history", chat: "Соседи по дому", by: "Claude Desktop", started: t - 5)
             let json = """
-                {"started":1,"online":true,"ready_at":1,"accounts":[{"name":"main","account":"Анна","online":true},
+                {"started":1,"online":true,"ready_at":1,"access":"write","accounts":[{"name":"main","account":"Анна","online":true},
                 {"name":"work","account":"Анна, работа","online":true}]}
                 """
             let status = try? JSONDecoder().decode(ServiceStatus.self, from: Data(json.utf8))

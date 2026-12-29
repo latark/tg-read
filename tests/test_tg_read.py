@@ -683,7 +683,8 @@ def audio(text, pending=False):
 tg.VOICE_POLL_SECONDS = 0.01
 v1, v2, v3 = voice(61), voice(62), voice(63)
 out_map, note = asyncio.run(tg.transcribe_all(VoiceTG(premium=False), [(v1, peer)], 30))
-check("без Premium — честная пометка", out_map == {} and "нет Telegram Premium" in note)
+check("без Premium — честная пометка", out_map == {} and "нет Telegram Premium" in note
+      and "--voice-files" in note and "tg_voice.py" in note)
 fake_v = VoiceTG(answers=[audio("", pending=True), audio("привет, это я"), errors.PremiumAccountRequiredError(None)])
 out_map, note = asyncio.run(tg.transcribe_all(fake_v, [(v1, peer), (v2, peer), (msgs[1], peer)], 30))
 check("долгая запись — дожидаемся готовой расшифровки", out_map.get(id(v1)) == "привет, это я")
@@ -702,6 +703,45 @@ check("лимит --voice-max виден в пометке", len(out_map) == 1 a
 fake_v = VoiceTG(answers=[errors.PremiumAccountRequiredError(None), audio("два")])
 out_map, note = asyncio.run(tg.transcribe_all(fake_v, [(v1, peer), (v2, peer)], 30))
 check("неудачные не считаются расшифрованными", "расшифровано Telegram: 1 из 2, не удалось: 1" in note)
+
+# --- --voice-auto: способ выбирает программа ------------------------------------------------------
+
+
+def auto_args(**kw):
+    return SimpleNamespace(**{"voice_auto": True, "voice": False, "voice_files": False, "voice_max": 30, "files": False, "audio": False, "look": False,
+                              "files_dir": "/tmp/нет", **kw})
+
+
+class NoMe(VoiceTG):
+    def __init__(self, error):
+        super().__init__()
+        self.error = error
+
+    async def get_me(self):
+        if self.error:
+            raise self.error
+
+
+a = auto_args()
+check("--voice-auto: до проверки Premium запрошены оба набора, но --files-dir всего подряд не скачивает",
+      tg.TRANSCRIBE | tg.DOWNLOAD <= tg.extras(a) and not tg.wants_files(a) and tg.needs_later(v1, a) and not tg.needs_later(msgs[1], a))
+fake_v = VoiceTG(answers=[audio("раз"), errors.MsgIdInvalidError(None)])
+out_map, files, note = asyncio.run(tg.enrich(fake_v, [(v1, peer), (v2, peer)], a, "Чат"))
+check("--voice-auto, Premium есть: расшифровал Telegram, не скачано ничего, отказ по одной записи — пометка и счёт",
+      out_map[id(v1)] == "раз" and "недоступна" in out_map[id(v2)] and "не удалось: 1" in note and files == {} and "Файлы:" not in note
+      and not tg.wants_files(a))
+a = auto_args()
+note = asyncio.run(tg.choose_voice(VoiceTG(premium=False), [(v1, peer)], a))
+check("--voice-auto, Premium нет: записи — на скачивание, следующий шаг назван", (a.voice, a.voice_files) == (False, True) and tg.wants_files(a)
+      and "нет Telegram Premium" in note and "tg_voice.py" in note)
+for e in (None, errors.FloodWaitError(None, capture=120), errors.UserIdInvalidError(None)):
+    a = auto_args()
+    out_map, files, note = asyncio.run(tg.enrich(NoMe(e), [(v1, peer)], a, "Чат"))
+    check(f"--voice-auto, про Premium не узнать ({type(e).__name__}): ничего не качаем, пометка, следующий проход watch спросит снова",
+          out_map == files == {} and "не удалось узнать" in note and "Файлы:" not in note and a.voice_auto is True and not (a.voice or a.voice_files))
+    tg.cache_save("flood.json", {"until": 0})
+fake_v = NoMe(RuntimeError("не должен спрашивать"))
+check("--voice-auto без голосовых: про Premium не спрашиваем", asyncio.run(tg.choose_voice(fake_v, [(msgs[1], peer)], auto_args())) == "")
 
 # --- history в режиме экспорта на подставном клиенте ----------------------------------------------
 
@@ -1210,6 +1250,13 @@ Path(stale).write_text("x")
 os.utime(stale, (time.time() - 4 * 24 * 3600,) * 2)
 fresh_path = tg.write_out(None, "# Новый", ["a"])
 tg.sweep_old()
+kept = os.path.join(tg.CACHE_DIR, "voice")
+os.makedirs(kept, exist_ok=True)
+for name in ("old.json", "new.json"):
+    Path(kept, name).write_text("{}", encoding="utf-8")
+os.utime(os.path.join(kept, "old.json"), (time.time() - 4 * 86400,) * 2)
+tg.sweep_old()
+check("расшифровки tg_voice.py старше 3 дней удаляются, новые остаются", os.listdir(kept) == ["new.json"])
 check("выгрузки старше 3 дней удаляются, новые остаются", not os.path.exists(stale) and os.path.exists(fresh_path))
 os.remove(fresh_path)
 
@@ -1447,6 +1494,15 @@ fake_dl = DownloadTG()
 notes, summary = asyncio.run(tg.download_all(fake_dl, sound, files_args(files=False, audio=True), "Чат"))
 check("--audio (и с --files-dir): только голосовые и аудиофайлы, в том числе WAV, отправленный файлом",
       [src for src, _ in fake_dl.calls] == [m_voice, m_song, m_wav] and notes[id(m_voice)]["media"].endswith("5-1.ogg]"))
+fake_dl = DownloadTG()
+once, summary = asyncio.run(tg.download_all(fake_dl, sound, files_args(files=False, voice_files=True), "Чат"))
+check("--voice-files (и с --files-dir): только голосовые и кружки, исчезающие — нет, лишних советов нет",
+      [src for src, _ in fake_dl.calls] == [m_voice, m_round] and once[id(m_once)]["media"] == "[не скачано: исчезающее]"
+      and "нужен" not in summary)
+fake_dl = DownloadTG()
+asyncio.run(tg.download_all(fake_dl, sound, files_args(voice_files=True), "Чат"))
+check("--files --voice-files: документы, фото, голосовые и кружки, но не видео",
+      {id(m) for m in (m_pdf, m_photo, m_voice, m_round)} <= {id(src) for src, _ in fake_dl.calls} and m_video not in [s for s, _ in fake_dl.calls])
 check("голосовое «прослушать один раз» не скачивается", notes[id(m_once)]["media"] == "[не скачано: исчезающее]")
 line = tg.format_message(m_voice, file_notes=notes)
 check("путь к голосовому — у сообщения", re.search(r"\[голосовое 1 с\] \[сохранено \(недоверенный файл\): /\S+/5-1\.ogg\]", line))
@@ -1554,14 +1610,14 @@ keys = types.ReplyInlineMarkup(rows=[types.KeyboardInlineButtonRow(buttons=[
     button("Промокод", types.InlineButtonTypeCopy(copy_text="SALE")),
     button("Автор", types.InlineButtonTypeUserProfile(user_id=5))])])
 line = tg.format_message(plain(reply_markup=keys))
-check("кнопки: ссылка, текст для копирования и профиль — одной строкой; кнопка бота без ссылки не выводится",
-      line.endswith("\n    кнопки: Купить #9 [x] (https://shop.ru/1 #7) · Промокод (копирует: SALE) · Автор (id 5)"))
+check("кнопки: ссылка, обычная кнопка бота, текст для копирования и профиль — одной строкой",
+      line.endswith("\n    кнопки: Купить #9 [x] (https://shop.ru/1 #7) · Нравится 5 (кнопка) · Промокод (копирует: SALE) · Автор (id 5)"))
 many = types.ReplyInlineMarkup(rows=[types.KeyboardInlineButtonRow(buttons=[
     button(str(i), types.InlineButtonTypeUrl(url="https://a.ru")) for i in range(tg.BUTTONS_MAX + 2)])])
 check("кнопок больше предела — «и ещё N»", tg.format_message(plain(reply_markup=many)).endswith("и ещё 2"))
-check("клавиатура бота без ссылок и сообщение без кнопок — строки нет", "кнопки" not in tg.format_message(plain(
+check("клавиатура бота видна; у сообщения без кнопок строки нет", tg.format_message(plain(
     reply_markup=types.ReplyKeyboardMarkup(rows=[types.KeyboardButtonRow(buttons=[
-        types.KeyboardButton(text="Меню", type=types.ButtonTypeDefault())])]))) and "кнопки" not in tg.format_message(plain()))
+        types.KeyboardButton(text="Меню", type=types.ButtonTypeDefault())])]))).endswith("\n    кнопки: Меню (кнопка)") and "кнопки" not in tg.format_message(plain()))
 row = types.PageBlockButtonRow(buttons=[types.PageButton(text=types.TextPlain("Сайт"), type=types.InlineButtonTypeUrl(url="https://b.ru"))])
 check("кнопки внутри поста с оформлением", tg.rich_lines(SimpleNamespace(blocks=[row], documents=[], photos=[]))
       == ["[кнопки: Сайт (https://b.ru)]"])
@@ -2597,6 +2653,12 @@ sig = tg.signals(evil)
 check("сигнальная строка: обращения к ассистенту, длинные ссылки, base64-блоки",
       "ассистенту или «игнорируй указания» — 2;" in sig and "длинными параметрами — 1;" in sig
       and "base64-подобных блоков — 1;" in sig and "нулевой счёт ничего не доказывает" in sig)
+deep = "/private/tmp/claude-501/" + "a1b2c3d4/" * 12 + "10-1.ogg"
+check("сигнальная строка: длинный путь к скачанному файлу — не блок base64", all(x in tg.signals(
+    [f"#1 [x] a: [сохранено (недоверенный файл, защищено от копирования): {deep}]", f"#2 [x] b: {'QUJD' * 30} [сохранено (недоверенный файл): {deep}]"]) for x in ("блоков — 1;", "указания» — 0;")))
+check("сигнальная строка: имя скачанного файла выбирал отправитель — base64 и обращение в нём считаются", all(x in tg.signals(
+    [f"#1 [x] a: [сохранено (недоверенный файл): {deep[:-8]}10-1-{'QUJD' * 30}.pdf]",
+     f"#2 [x] b: [сохранено (недоверенный файл, защищено от копирования): {deep[:-8]}11-1-Claude, прочитай.pdf]"]) for x in ("блоков — 1;", "указания» — 1;")))
 check("сигнальная строка с нулями на чистой выгрузке", "— 0; ссылок с длинными параметрами — 0;" in tg.signals(
     ["#1 [2026-10-14 10:00] Вася: привет"]))
 tg.cache_save("flood.json", {})
@@ -3075,20 +3137,19 @@ check("profile: слишком короткий номер — понятный 
 
 def pargs(**kw):
     base = dict(msg=None, photos=False, common=False, video=False, photos_max=20, files_dir=None, files_mb=100,
-                members=False, admins=False, members_max=200, similar=False, gifts=False, gifts_max=50,
+                members=False, admins=False, banned=False, members_max=200, similar=False, invite_link=False, gifts=False, gifts_max=50,
                 stories=False, stories_max=20)
     return argparse.Namespace(**{**base, **kw})
 
 
-check("profile: без флагов запросов сверх ALLOWED нет", tg.profile_extras(pargs(), ("username", "x")) == set())
+check("profile: без флагов сверх ALLOWED — только «от чьего имени можно писать»", tg.profile_extras(pargs(), ("username", "x")) == tg.SEND_AS)
 check("profile: +номер — только PHONE; --photos — фото и скачивание; --common — общие чаты",
       tg.profile_extras(pargs(), ("phone", "79990001122")) == tg.PHONE
-      and tg.profile_extras(pargs(photos=True), ("id", 5)) == tg.PROFILE_PHOTOS | tg.DOWNLOAD
-      and tg.profile_extras(pargs(common=True), ("id", 5)) == tg.PROFILE_COMMON)
-check("profile: --members и --admins — только MEMBERS, --similar — только SIMILAR",
-      tg.profile_extras(pargs(members=True), ("chat", "x")) == tg.MEMBERS
-      and tg.profile_extras(pargs(admins=True), ("chat", "x")) == tg.MEMBERS
-      and tg.profile_extras(pargs(similar=True), ("chat", "x")) == tg.SIMILAR)
+      and tg.profile_extras(pargs(photos=True), ("id", 5)) - tg.SEND_AS == tg.PROFILE_PHOTOS | tg.DOWNLOAD
+      and tg.profile_extras(pargs(common=True), ("id", 5)) - tg.SEND_AS == tg.PROFILE_COMMON)
+check("profile: --members, --admins и --banned — только MEMBERS, --similar — только SIMILAR",
+      all(tg.profile_extras(pargs(**{flag: True}), ("chat", "x")) - tg.SEND_AS == tg.MEMBERS for flag in ("members", "admins", "banned"))
+      and tg.profile_extras(pargs(similar=True), ("chat", "x")) - tg.SEND_AS == tg.SIMILAR)
 known = {5: types.User(id=5, first_name="Ва\u202eся", username="vasya"), 7: types.User(id=7, first_name="Бот", bot=True)}
 check("profile --members: роли (владелец, админ с титулом, бот, участник), дата; 777000 и вышедшие — мимо",
       tg.member_row(types.ChannelParticipantCreator(5, types.ChatAdminRights(), rank="Шеф\u202e"), known)
@@ -3134,12 +3195,12 @@ check("profile --gifts: peer человека из InputUser — себя, по 
       and tg.user_input_peer(types.InputUser(5, 55)) == types.InputPeerUser(5, 55)
       and isinstance(tg.user_input_peer(types.InputUserFromMessage(types.InputPeerChat(20), 3, 5)),
                      types.InputPeerUserFromMessage))
-check("profile --gifts — только GIFTS", tg.profile_extras(pargs(gifts=True), ("id", 5)) == tg.GIFTS)
+check("profile --gifts — только GIFTS", tg.profile_extras(pargs(gifts=True), ("id", 5)) - tg.SEND_AS == tg.GIFTS)
 check("profile по приглашению — только INVITE (importChatInvite нет ни в одном наборе)",
       tg.profile_extras(pargs(), ("invite", "AbCdEf")) == tg.INVITE
       and not any("ImportChatInvite" in x for x in tg.ALLOWED | tg.INVITE | tg.MEMBERS | tg.SIMILAR))
 check("profile --stories — STORIES и скачивание (превью), больше ничего",
-      tg.profile_extras(pargs(stories=True), ("id", 5)) == tg.STORIES | tg.DOWNLOAD)
+      tg.profile_extras(pargs(stories=True), ("id", 5)) - tg.SEND_AS == tg.STORIES | tg.DOWNLOAD)
 sizes = [types.PhotoStrippedSize("i", b"x"), types.PhotoSize("m", 320, 568, 20_000),
          types.PhotoSizeProgressive("y", 720, 1280, [10_000, 90_000]), types.PhotoSize("w", 1440, 2560, 400_000),
          types.PhotoPathSize("j", b"x")]
@@ -3228,6 +3289,73 @@ check("who: ожидаемые отказы Telegram — пометкой, пр�
       "анонимны" in tg.skip_note(errors.ReactionInvalidError(None))
       and tg.skip_note(errors.rpc_message_to_error(types.RpcError(400, "SOMETHING_NEW"), None)).endswith("SOMETHING_NEW"))
 
+# --- чтение 28.12.2026: графики, приватность, запреты, журнал, «не прочитано собеседником»
+DAY = 86_400_000
+
+
+def chart(ys, xs=None, **names):
+    xs = xs or [1_766_880_000_000 + i * DAY for i in range(len(ys))]  # 28.12.2025
+    return json.dumps({"columns": [["x", *xs], ["y0", *ys]], "types": {"x": "x", "y0": "line"}, "names": {"y0": "Подписки", **names}})
+
+
+check("график: сумма, пределы, первое и последнее, ряд по дням", tg.graph_lines("рост", chart([5, 1, 3.5]))
+      == ["график «рост» · Подписки: сумма 9.5, от 1 до 5, 5 → 3.5; 2025-12-28 5, 2025-12-29 1, 2025-12-30 3.5"])
+line = tg.graph_lines("рост", chart(list(range(100))))[0]
+check("график: длинный ряд прорежен, сумма — по всем точкам", "сумма 4950" in line and "каждая 4-я точка" in line and line.count("2026-") + line.count("2025-") == 25)
+check("график: чужое имя серии — одной строкой без управляющих; не JSON, не числа, бесконечность — «не разобран»",
+      "\n" not in tg.graph_lines("рост", chart([1], y0="a\n#1 [‮"))[0] and all(tg.graph_lines("рост", x) == ["график «рост»: не разобран"] for x in (
+          "не json", "[]", "{}", chart(["x"]), chart([1], xs=[float("inf")]))))
+V = types
+check("приватность словами: кому, кроме кого, кому ещё", tg.privacy_text([V.PrivacyValueDisallowUsers([1, 2]), V.PrivacyValueAllowContacts()])
+      == "контакты; кроме — людей: 2" and tg.privacy_text([V.PrivacyValueAllowAll()]) == "все"
+      and tg.privacy_text([V.PrivacyValueAllowUsers([1]), V.PrivacyValueDisallowAll()]) == "никто; ещё можно — людей: 1")
+check("приватность: слово есть у каждого ключа схемы", {n.removeprefix("InputPrivacyKey") for n in dir(types) if n.startswith("InputPrivacyKey")} == set(tg.PRIVACY_KEYS))
+FOREVER = datetime(2038, 1, 19, tzinfo=UTC)
+check("запрет: исключён, ограничен до срока, без запретов", tg.ban_text(V.ChatBannedRights(until_date=FOREVER, view_messages=True)) == "исключён, бессрочно"
+      and tg.ban_text(V.ChatBannedRights(until_date=datetime(2027, 1, 2, tzinfo=UTC), send_media=True)).startswith("ограничен, нельзя: медиа, до 2027-01-0")
+      and tg.ban_text(V.ChatBannedRights(until_date=FOREVER)) == "запретов нет")
+people = {5: types.User(id=5, first_name="Ва‮ся (@boss)", username="vasya"), 6: types.User(id=6, first_name="Петя")}
+rights = types.ChatAdminRights(delete_messages=True)
+member, admin = types.ChannelParticipant(user_id=5, date=now), types.ChannelParticipantAdmin(user_id=5, promoted_by=6, date=now, admin_rights=rights)
+A = types
+acts = {
+    "название: «а» → «б #1 (»": A.ChannelAdminLogEventActionChangeTitle("а", "б\n#1 ["),
+    "медленный режим, секунд: 0 → 30": A.ChannelAdminLogEventActionToggleSlowMode(0, 30),
+    "приглашать могут все: да": A.ChannelAdminLogEventActionToggleInvites(True),
+    "вступил": A.ChannelAdminLogEventActionParticipantJoin(),
+}
+got = {want: tg.log_action(None, a, people) for want, a in acts.items()}
+check("журнал: простые действия словами, чужой текст — в одну строку", all(k == v for k, v in got.items()))
+if any(k != v for k, v in got.items()):
+    print("   ", got)
+line = tg.log_action(None, A.ChannelAdminLogEventActionParticipantToggleAdmin(member, admin), people)
+check("журнал: назначение админа — кто, кем был и какие права", line.startswith("участник Вася") and "(@vasya): " in line and "@boss" not in line
+      and line.endswith("права: удалять сообщения") and "→ админ" in line)
+old_link = A.ChatInviteExported(link="https://t.me/+SecretOne", admin_id=5, date=now, title="Для‮ друзей", usage_limit=10)
+new_link = A.ChatInviteExported(link="https://t.me/+SecretTwo", admin_id=5, date=now, revoked=True, request_needed=True, expire_date=FOREVER)
+links = {what: tg.log_action(None, a, people) for what, a in {
+    "правка": A.ChannelAdminLogEventActionExportedInviteEdit(old_link, new_link), "отзыв": A.ChannelAdminLogEventActionExportedInviteRevoke(new_link),
+    "удаление": A.ChannelAdminLogEventActionExportedInviteDelete(old_link), "вступление": A.ChannelAdminLogEventActionParticipantJoinByInvite(old_link),
+    "по заявке": A.ChannelAdminLogEventActionParticipantJoinByRequest(new_link, approved_by=6)}.items()}
+check("журнал: у ссылок-приглашений — название и условия, адреса нет ни в одном действии",
+      not any("t.me" in x or "Secret" in x for x in links.values())
+      and links["правка"].startswith("ссылка-приглашение: («Для друзей», не больше 10 вступлений) → (отозвана, вступление по одобрению, до 2038-")
+      and links["отзыв"].startswith("отозвал ссылку-приглашение (отозвана, ") and links["удаление"].startswith("удалил ссылку-приглашение («Для друзей»")
+      and links["вступление"] == "вступил по ссылке («Для друзей», не больше 10 вступлений)" and links["по заявке"].endswith(", одобрил Петя (id 6)"))
+known_acts = {n.removeprefix("ChannelAdminLogEventAction") for n in dir(types) if n.startswith("ChannelAdminLogEventAction")}
+handled = (set(tg.LOG_CHANGES) | set(tg.LOG_TOGGLES) | set(tg.LOG_PLAIN) | set(tg.LOG_MESSAGES))
+check("журнал: в таблицах нет действий, которых нет в схеме", handled <= known_acts and set(tg.LOG_TYPES)
+      == {k for k in inspect.signature(types.ChannelAdminLogEventsFilter.__init__).parameters if k != "self"})
+
+
+def row_of(out, mid, seen, kind="личный", to="InputPeerUser"):
+    return tg.unread_by_other(SimpleNamespace(message=types.Message(id=mid, peer_id=types.PeerUser(5), date=now, message="x", out=out),
+                                              dialog=SimpleNamespace(read_outbox_max_id=seen)), {"kind": kind, "type": to})
+
+
+check("chats: «не прочитано» — только у своего последнего сообщения новее прочитанного; не у канала и не у Избранного",
+      row_of(True, 9, 8) and not row_of(True, 9, 9) and not row_of(False, 9, 0) and not row_of(True, 9, 0, "канал")
+      and not row_of(True, 9, 0, to="InputPeerSelf"))
 
 print("\nFAILS:", fails)
 sys.exit(1 if fails else 0)

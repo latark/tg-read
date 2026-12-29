@@ -41,7 +41,7 @@ jobs:
           enable-cache: false
       - run: |
           failed=""
-          for suite in read readd e2e mcp linux; do
+          for suite in read readd e2e mcp linux voice; do
             echo "::group::$suite"
             uv run --locked --script "tests/test_tg_$suite.py" || failed="$failed $suite"
             echo "::endgroup::"

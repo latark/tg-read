@@ -43,10 +43,12 @@ struct MainWindow: View {
                     Text(a.account.flatMap { $0.isEmpty ? nil : $0 } ?? a.name)
                 }
             }
-        } footer: {
-            Text("TG-Read только читает: отправить, удалить или отметить прочитанным он не может.")
-                .font(.footnote).foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            if let status = model.snapshot.status {
+                let access = Words.access(status.access)
+                Row(symbol: "hand.raised", color: .secondary, title: access.title, hint: access.hint) {
+                    Button("Изменить…") { model.terminal(.access) }
+                }
+            }
         }
     }
 

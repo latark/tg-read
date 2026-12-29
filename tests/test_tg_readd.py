@@ -17,6 +17,7 @@ import builtins
 import contextlib
 import faulthandler
 import hashlib
+import hmac
 import importlib.util
 import inspect
 import io
@@ -80,6 +81,7 @@ tgd.session_on_telegram = lambda session: True
 
 from telethon import errors  # noqa: E402 — после загрузки модулей
 from telethon.extensions import BinaryReader  # noqa: E402
+from telethon.sessions import StringSession  # noqa: E402
 from telethon.tl import functions, types  # noqa: E402
 
 fails = 0
@@ -130,31 +132,36 @@ peer = types.InputPeerSelf()
 
 # --- списки запросов: клиент и процесс не разошлись --------------------------------------------------------------
 
+NEW_SETS = ("SCHEDULED", "CONTACTS", "BLOCKED", "ADMIN_LOG", "STATS", "PRIVACY", "CHATLIST", "QUICK", "MY_STICKERS", "PEER_STORIES", "SEND_AS")
 check("наборы клиента (ALLOWED и под флагами) в сумме равны WIRE процесса — ничего лишнего и ничего не потеряно",
       (tg.ALLOWED | tg.TRANSCRIBE | tg.TAKEOUT | tg.DOWNLOAD | tg.FIND | tg.POSTS | tg.PROFILE | tg.PHONE
        | tg.STORIES | tg.GIFTS | tg.MEMBERS | tg.INVITE | tg.SIMILAR | tg.WHO | tg.FACTCHECK | tg.EMOJI
-       | tg.STICKERS | tg.SAVED | tg.MENTIONS
+       | tg.STICKERS | tg.SAVED | tg.MENTIONS | set().union(*(getattr(tg, n) for n in NEW_SETS))
        | {n for n in tg.POSTS_TEXT if "(" not in n}) == tgd.WIRE)
 check("profile: наборы PROFILE и PHONE у клиента и процесса совпадают", tg.PROFILE == tgd.PROFILE and tg.PHONE == tgd.PHONE)
-check("наборы STORIES, GIFTS, MEMBERS, INVITE, SIMILAR, WHO, FACTCHECK, EMOJI, STICKERS, SAVED, MENTIONS у клиента и процесса совпадают",
+check("наборы STORIES, GIFTS, MEMBERS, INVITE, SIMILAR, WHO, FACTCHECK, EMOJI, STICKERS, SAVED, MENTIONS и чтения 28.12.2026 у клиента и процесса совпадают",
       all(getattr(tg, n) == getattr(tgd, n) for n in ("STORIES", "GIFTS", "MEMBERS", "INVITE", "SIMILAR", "WHO",
-                                                      "FACTCHECK", "EMOJI", "STICKERS", "SAVED", "MENTIONS")))
+                                                      "FACTCHECK", "EMOJI", "STICKERS", "SAVED", "MENTIONS", *NEW_SETS)))
 client_sets = (tg.ALLOWED | tg.TRANSCRIBE | tg.TAKEOUT | tg.DOWNLOAD | tg.FIND | tg.POSTS | tg.POSTS_TEXT | tg.PROFILE
                | tg.PHONE | tg.STORIES | tg.GIFTS | tg.MEMBERS | tg.INVITE | tg.SIMILAR | tg.WHO | tg.FACTCHECK | tg.EMOJI
-               | tg.STICKERS | tg.SAVED | tg.MENTIONS)
+               | tg.STICKERS | tg.SAVED | tg.MENTIONS | set().union(*(getattr(tg, n) for n in NEW_SETS)))
 never = {"contacts.ImportContactsRequest", "contacts.AddContactRequest", "contacts.DeleteContactsRequest",
-         "contacts.GetContactsRequest", "contacts.DeleteByPhonesRequest", "photos.UpdateProfilePhotoRequest",
+         "contacts.BlockRequest", "contacts.UnblockRequest", "contacts.DeleteByPhonesRequest", "photos.UpdateProfilePhotoRequest",
          "photos.UploadProfilePhotoRequest", "photos.DeletePhotosRequest", "users.GetSavedMusicRequest",
-         "users.GetSavedMusicByIDRequest", "messages.GetSponsoredMessagesRequest", "channels.GetAdminLogRequest",
+         "users.GetSavedMusicByIDRequest", "messages.GetSponsoredMessagesRequest", "account.SetPrivacyRequest",
+         "chatlists.JoinChatlistInviteRequest", "chatlists.JoinChatlistUpdatesRequest", "messages.SendScheduledMessagesRequest",
+         "messages.DeleteScheduledMessagesRequest", "messages.SendQuickReplyMessagesRequest", "messages.EditQuickReplyShortcutRequest",
+         "messages.SaveDefaultSendAsRequest", "messages.InstallStickerSetRequest", "messages.GetAllDraftsRequest",
          "messages.SendVoteRequest", "messages.ImportChatInviteRequest", "messages.HideChatJoinRequestRequest",
          "payments.ConvertStarGiftRequest", "payments.TransferStarGiftRequest", "payments.SaveStarGiftRequest",
          "messages.ReadSavedHistoryRequest", "messages.DeleteSavedHistoryRequest",
          "messages.ToggleSavedDialogPinRequest"}
-check("контакты, правка фото, музыка профиля, реклама, журнал админов, голос, вступление по ссылке, действия с "
-      "подарками и Избранным — ни в WIRE, ни в наборах клиента", not (never & (tgd.WIRE | client_sets)))
-check("из stories.* — только getPinnedStories и getStoriesByID (ни readStories, ни incrementStoryViews, ни прочих)",
+NEVER = never  # имя never ниже занято функциями
+check("правка контактов и фото, блокировка, музыка профиля, реклама, приватность, голос, вступление по ссылке и в папку, отправка "
+      "отложенных и быстрых ответов, действия с подарками и Избранным — ни в WIRE, ни в наборах клиента", not (never & (tgd.WIRE | client_sets)))
+check("из stories.* — только getPinnedStories, getStoriesByID и getPeerStories (ни readStories, ни incrementStoryViews, ни прочих)",
       {n for n in tgd.WIRE | client_sets if n.startswith("stories.")}
-      == {"stories.GetPinnedStoriesRequest", "stories.GetStoriesByIDRequest"})
+      == {"stories.GetPinnedStoriesRequest", "stories.GetStoriesByIDRequest", "stories.GetPeerStoriesRequest"})
 check("из payments.* — только getSavedStarGifts (никаких покупок, переводов и действий с подарками)",
       {n for n in tgd.WIRE | client_sets if n.startswith("payments.")} == {"payments.GetSavedStarGiftsRequest"})
 check("ALLOWED клиента и процесса совпадают", tg.ALLOWED == tgd.ALLOWED)
@@ -188,6 +195,37 @@ def dialogs_request():
         offset_date=None, offset_id=0, offset_peer=types.InputPeerEmpty(), limit=10, hash=0)
 
 
+def call_log(**kw):
+    """Журнал звонков: поиск без чата с фильтром звонков."""
+    return functions.messages.SearchRequest(**{
+        "peer": types.InputPeerEmpty(), "q": "", "filter": types.InputMessagesFilterPhoneCalls(), "min_date": None, "max_date": None,
+        "offset_id": 0, "add_offset": 0, "limit": 100, "max_id": 0, "min_id": 0, "hash": 0, **kw})
+
+
+CHAN = types.InputChannel(1, 2)
+# Чтение 28.12.2026: заготовки запросов — в typical, а с лишним полем — в отказах
+READS = {
+    "GetScheduledHistory": lambda **kw: functions.messages.GetScheduledHistoryRequest(**{"peer": types.InputPeerChannel(1, 2), "hash": 0, **kw}),
+    "GetContacts": lambda **kw: functions.contacts.GetContactsRequest(**{"hash": 0, **kw}),
+    "GetBlocked": lambda **kw: functions.contacts.GetBlockedRequest(**{"offset": 0, "limit": 100, **kw}),
+    "GetAdminLog": lambda **kw: functions.channels.GetAdminLogRequest(**{
+        "channel": CHAN, "q": "", "max_id": 2**40, "min_id": 0, "limit": 100,
+        "events_filter": types.ChannelAdminLogEventsFilter(ban=True), **kw}),
+    "GetBroadcastStats": lambda **kw: functions.stats.GetBroadcastStatsRequest(**{"channel": CHAN, **kw}),
+    "GetMegagroupStats": lambda **kw: functions.stats.GetMegagroupStatsRequest(**{"channel": CHAN, **kw}),
+    "GetMessageStats": lambda **kw: functions.stats.GetMessageStatsRequest(**{"channel": CHAN, "msg_id": 5, **kw}),
+    "GetMessagePublicForwards": lambda **kw: functions.stats.GetMessagePublicForwardsRequest(**{
+        "channel": CHAN, "msg_id": 5, "offset": "", "limit": 50, **kw}),
+    "LoadAsyncGraph": lambda **kw: functions.stats.LoadAsyncGraphRequest(**{"token": "abc:1", **kw}),
+    "GetPrivacy": lambda **kw: functions.account.GetPrivacyRequest(**{"key": types.InputPrivacyKeyStatusTimestamp(), **kw}),
+    "CheckChatlistInvite": lambda **kw: functions.chatlists.CheckChatlistInviteRequest(**{"slug": "AbC_d-1", **kw}),
+    "GetQuickReplies": lambda **kw: functions.messages.GetQuickRepliesRequest(**{"hash": 0, **kw}),
+    "GetQuickReplyMessages": lambda **kw: functions.messages.GetQuickReplyMessagesRequest(**{"shortcut_id": 3, "hash": 0, **kw}),
+    "GetAllStickers": lambda **kw: functions.messages.GetAllStickersRequest(**{"hash": 0, **kw}),
+    "GetPeerStories": lambda **kw: functions.stories.GetPeerStoriesRequest(**{"peer": types.InputPeerUser(5, 6), **kw}),
+    "GetSendAs": lambda **kw: functions.channels.GetSendAsRequest(**{"peer": types.InputPeerChannel(1, 2), **kw}),
+    "Search (журнал звонков)": call_log,
+}
 file_loc = types.InputDocumentFileLocation(id=1, access_hash=1, file_reference=b"", thumb_size="")
 typical = {
     "GetHistory": history_request(),
@@ -246,6 +284,7 @@ typical = {
     "GetSavedHistory": functions.messages.GetSavedHistoryRequest(
         peer=types.InputPeerUser(5, 6), offset_id=0, offset_date=None, add_offset=0, limit=100, max_id=0, min_id=0,
         hash=0),
+    **{name: make() for name, make in READS.items()},
     "InvokeWithoutUpdates(Search)": functions.InvokeWithoutUpdatesRequest(search_request()),
     "InvokeWithoutUpdates(Takeout(Search))": functions.InvokeWithoutUpdatesRequest(
         functions.InvokeWithTakeoutRequest(7, search_request())),
@@ -311,15 +350,16 @@ writes = {
         functions.InvokeWithoutUpdatesRequest(functions.InvokeWithoutUpdatesRequest(history_request())))),
     "stories.ReadStories (отметка «просмотрено»)": functions.stories.ReadStoriesRequest(peer=peer, max_id=5),
     "stories.IncrementStoryViews": functions.stories.IncrementStoryViewsRequest(peer=peer, id=[5]),
-    "stories.GetPeerStories (открыть активные)": functions.stories.GetPeerStoriesRequest(peer=peer),
+    "stories.GetAllStories": functions.stories.GetAllStoriesRequest(),
+    "SetPrivacy": functions.account.SetPrivacyRequest(key=types.InputPrivacyKeyPhoneNumber(), rules=[]),
+    "JoinChatlistInvite (добавить папку)": functions.chatlists.JoinChatlistInviteRequest(slug="AbC", peers=[]),
+    "SendScheduledMessages": functions.messages.SendScheduledMessagesRequest(peer=peer, id=[1]),
     "ImportChatInvite (вступление по ссылке)": functions.messages.ImportChatInviteRequest(hash="AbCdEf"),
     "InstallStickerSet (добавить набор себе)": functions.messages.InstallStickerSetRequest(
         stickerset=types.InputStickerSetID(id=5, access_hash=6), archived=False),
     "SaveRecentSticker": functions.messages.SaveRecentStickerRequest(
         id=types.InputDocument(id=1, access_hash=1, file_reference=b""), unsave=False),
     "SendVote": functions.messages.SendVoteRequest(peer=peer, msg_id=1, options=[b"0"]),
-    "GetAdminLog": functions.channels.GetAdminLogRequest(channel=types.InputChannel(1, 2), q="", max_id=0, min_id=0,
-                                                        limit=10),
     "не TLRequest": object(),
 }
 for name, request in writes.items():
@@ -329,6 +369,38 @@ for name, request in writes.items():
     except tgd.Refused:
         ok = True
     check(f"процесс отклоняет: {name}", ok)
+
+# Поля читающих запросов — закрытым списком: лишнее или чужое значение — отказ, и самого значения в отказе нет
+extra_fields = {
+    "GetScheduledHistory": [{"hash": 5}], "GetContacts": [{"hash": 5}], "GetQuickReplies": [{"hash": 5}], "GetAllStickers": [{"hash": 5}],
+    "GetBlocked": [{"limit": 0}, {"limit": 101}, {"offset": -1}, {"my_stories_from": True}],
+    "GetAdminLog": [{"q": "секрет"}, {"min_id": 1}, {"max_id": -1}, {"limit": 101}, {"admins": [types.InputUser(5, 6)]}, {"channel": types.InputChannelEmpty()}],
+    "GetBroadcastStats": [{"dark": True}, {"channel": types.InputChannelEmpty()}], "GetMegagroupStats": [{"dark": True}],
+    "GetMessageStats": [{"dark": True}, {"msg_id": -1}],
+    "GetMessagePublicForwards": [{"offset": "а"}, {"offset": "x" * 513}, {"limit": 101}, {"msg_id": -5}],
+    "LoadAsyncGraph": [{"x": 5}, {"token": ""}, {"token": "a\nb"}], "GetPrivacy": [{"key": types.InputPeerSelf()}],
+    "CheckChatlistInvite": [{"slug": ""}, {"slug": "a/b"}, {"slug": "x" * 65}],
+    "GetQuickReplyMessages": [{"hash": 5}, {"id": [1]}, {"shortcut_id": -1}], "GetPeerStories": [{"peer": types.InputPeerEmpty()}],
+    "GetSendAs": [{"for_paid_reactions": True}, {"for_live_stories": True}, {"peer": types.InputPeerEmpty()}],
+    "Search (журнал звонков)": [{"q": "секрет"}, {"from_id": types.InputPeerUser(5, 6)}, {"min_date": now}, {"limit": 0}, {"limit": 101}, {"hash": 5},
+                                {"max_id": 5}, {"min_id": 5}, {"add_offset": -1}, {"top_msg_id": 5}, {"saved_peer_id": types.InputPeerSelf()},
+                                {"filter": types.InputMessagesFilterEmpty()}, {"filter": types.InputMessagesFilterUrl()}],
+}
+check("лишние поля проверены у каждого нового запроса", set(extra_fields) == set(READS)
+      and {tgd.request_name(make()) for n, make in READS.items() if "Search" not in n} == set(tgd.READ_FIELDS))
+for name, cases in extra_fields.items():
+    passed = []
+    for kw in cases:
+        for wrap in (lambda q: q, functions.InvokeWithoutUpdatesRequest):
+            try:
+                tgd.check_wire(wrap(READS[name](**kw)))
+                passed.append(kw)
+            except tgd.Refused as e:
+                if "секрет" in str(e):
+                    passed.append(str(e))
+    check(f"лишнее поле — отказ: {name}", not passed)
+    if passed:
+        print("   ", passed)
 
 paid = [functions.channels.SearchPostsRequest(offset_rate=0, offset_peer=types.InputPeerEmpty(), offset_id=0, limit=10,
                                               allow_paid_stars=50, **kw) for kw in ({"query": "кофе"}, {"hashtag": "x"})]
@@ -353,7 +425,7 @@ for c in wire_classes:
     star_params += [f"{c.__name__}.{p}" for p in inspect.signature(c.__init__).parameters
                     if any(w in p.lower() for w in ("star", "paid", "price", "pay"))]
 check("среди запросов процесса платить может только SearchPosts, и allow_paid_stars у него закрыт",
-      star_params == ["SearchPostsRequest.allow_paid_stars"])
+      star_params == ["GetSendAsRequest.for_paid_reactions", "SearchPostsRequest.allow_paid_stars"])  # первое — вид списка, закрыт READ_FIELDS
 
 # --- служебный чат 777000: запрос -------------------------------------------------------------------------------------
 
@@ -380,6 +452,8 @@ service_refs = {
     "GetMessageReactionsList": functions.messages.GetMessageReactionsListRequest(
         peer=types.InputPeerUser(SERVICE, 0), id=1, limit=100),
     "GetPollVotes": functions.messages.GetPollVotesRequest(peer=types.InputPeerUser(SERVICE, 0), id=1, limit=50),
+    **{name: READS[name](peer=types.InputPeerUser(SERVICE, 0)) for name in ("GetScheduledHistory", "GetPeerStories", "GetSendAs", "Search (журнал звонков)")},
+    "GetAdminLog по админу 777000": READS["GetAdminLog"](admins=[types.InputUser(SERVICE, 0)]),
     "GetMessageReadParticipants": functions.messages.GetMessageReadParticipantsRequest(
         peer=types.InputPeerUser(SERVICE, 0), msg_id=1),
     "GetOutboxReadDate": functions.messages.GetOutboxReadDateRequest(peer=types.InputPeerUser(SERVICE, 0), msg_id=1),
@@ -483,6 +557,129 @@ res, cut = scrubbed(types.updates.Difference(new_messages=[], new_encrypted_mess
     types.UpdateServiceNotification(type="x", message="Login code: 1", media=types.MessageMediaEmpty(), entities=[])],
     chats=[], users=[], state=types.updates.State(1, 1, 1, 1, 1)))
 check("UpdateServiceNotification (текст от Telegram) вырезается", res.other_updates == [])
+# --- 777000 в ответах чтения 28.12.2026: через сам процесс (Daemon.call), как у клиента
+tg_user = types.User(id=SERVICE, first_name="Telegram", phone="42777")
+both = [tg_user, types.User(id=5, first_name="Вася")]
+from_service = msg(11, 5, "Код входа: 12345", fwd_from=types.MessageFwdHeader(date=now, from_id=types.PeerUser(SERVICE)))
+
+
+def event(i, user, action):
+    return types.ChannelAdminLogEvent(id=i, date=now, user_id=user, action=action)
+
+
+def banned(user, by=5):
+    return types.ChannelParticipantBanned(peer=types.PeerUser(user), kicked_by=by, date=now, banned_rights=types.ChatBannedRights(until_date=now))
+
+
+def active(i, **kw):
+    return types.StoryItem(id=i, date=now, expire_date=now, media=types.MessageMediaEmpty(), **kw)
+
+
+def graph():
+    return types.StatsGraph(json=types.DataJSON("{}"))
+
+
+NO_STATS = {"period": types.StatsDateRangeDays(now, now), **{k: types.StatsAbsValueAndPrev(1, 1) for k in ("members", "messages", "viewers", "posters")},
+            **{k: graph() for k in inspect.signature(types.stats.MegagroupStats.__init__).parameters if k.endswith("_graph")}}
+service_answers = {  # имя: (ответ Telegram, что должно остаться)
+    "GetScheduledHistory": (types.messages.Messages(topics=[], messages=[code_msg, from_service, msg(12, 5)], chats=[], users=both),
+                            lambda o: [m.id for m in o.messages] == [12]),
+    "GetContacts": (types.contacts.Contacts(contacts=[types.Contact(SERVICE, False), types.Contact(5, True)], saved_count=0, users=both),
+                    lambda o: [c.user_id for c in o.contacts] == [5]),
+    "GetBlocked": (types.contacts.Blocked(blocked=[types.PeerBlocked(types.PeerUser(SERVICE), now), types.PeerBlocked(types.PeerUser(5), now)],
+                                          chats=[], users=both), lambda o: [b.peer_id.user_id for b in o.blocked] == [5]),
+    "GetAdminLog": (types.channels.AdminLogResults(events=[
+        event(1, SERVICE, types.ChannelAdminLogEventActionParticipantJoin()), event(2, 5, types.ChannelAdminLogEventActionDeleteMessage(from_service)),
+        event(3, 5, types.ChannelAdminLogEventActionEditMessage(prev_message=from_service, new_message=msg(11, 5, "x"))),
+        event(4, 5, types.ChannelAdminLogEventActionUpdatePinned(from_service)),
+        event(5, 5, types.ChannelAdminLogEventActionParticipantInvite(types.ChannelParticipant(user_id=SERVICE, date=now))),
+        event(6, 5, types.ChannelAdminLogEventActionParticipantToggleBan(banned(SERVICE), banned(SERVICE))),
+        event(7, 5, types.ChannelAdminLogEventActionChangeTitle("а", "б"))], chats=[], users=both), lambda o: [e.id for e in o.events] == [7]),
+    "GetMegagroupStats": (types.stats.MegagroupStats(
+        **NO_STATS, top_posters=[types.StatsGroupTopPoster(SERVICE, 1, 1), types.StatsGroupTopPoster(5, 1, 1)],
+        top_admins=[types.StatsGroupTopAdmin(SERVICE, 1, 1, 1)], top_inviters=[types.StatsGroupTopInviter(SERVICE, 1)], users=both),
+        lambda o: [t.user_id for t in o.top_posters] == [5] and o.top_admins == o.top_inviters == []),
+    "GetMessagePublicForwards": (types.stats.PublicForwards(count=3, forwards=[
+        types.PublicForwardMessage(from_service), types.PublicForwardStory(types.PeerUser(SERVICE), active(1)), types.PublicForwardMessage(msg(13, 5))],
+        chats=[], users=both), lambda o: [f.message.id for f in o.forwards] == [13]),
+    "GetPrivacy": (types.account.PrivacyRules(rules=[types.PrivacyValueAllowUsers([SERVICE, 5])], chats=[], users=both),
+                   lambda o: o.rules[0].users == [5]),
+    "CheckChatlistInvite": (types.chatlists.ChatlistInvite(title=types.TextWithEntities("Папка", []), peers=[
+        types.PeerUser(SERVICE), types.PeerChannel(1)], chats=[], users=both), lambda o: [type(p) for p in o.peers] == [types.PeerChannel]),
+    "GetQuickReplies": (types.messages.QuickReplies(quick_replies=[types.QuickReply(1, "код", 11, 1)], messages=[from_service, msg(14, 5)], chats=[],
+                                                    users=both), lambda o: [m.id for m in o.messages] == [14]),
+    "GetQuickReplyMessages": (types.messages.Messages(topics=[], messages=[from_service], chats=[], users=both), lambda o: o.messages == []),
+    "GetPeerStories": (types.stories.PeerStories(stories=types.PeerStories(peer=types.PeerUser(5), stories=[
+        active(1, from_id=types.PeerUser(SERVICE)), active(2, fwd_from=types.StoryFwdHeader(from_=types.PeerUser(SERVICE))), active(3)]), chats=[], users=both),
+        lambda o: [x.id for x in o.stories.stories] == [3]),
+    "GetSendAs": (types.channels.SendAsPeers(peers=[types.SendAsPeer(types.PeerUser(SERVICE)), types.SendAsPeer(types.PeerUser(5))], chats=[], users=both),
+                  lambda o: [x.peer.user_id for x in o.peers] == [5]),
+    "Search (журнал звонков)": (types.messages.Messages(topics=[], messages=[
+        types.MessageService(id=1, peer_id=types.PeerUser(u), date=now, action=types.MessageActionPhoneCall(call_id=1)) for u in (SERVICE, 5)],
+        chats=[], users=both), lambda o: [m.peer_id.user_id for m in o.messages] == [5]),
+    "GetParticipants (исключённые)": (types.channels.ChannelParticipants(count=2, participants=[banned(SERVICE), banned(5)], chats=[], users=both),
+                                      lambda o: [x.peer.user_id for x in o.participants] == [5]),
+}
+SERVICE_BYTES = struct.pack("<q", SERVICE)
+
+
+class AnswerBackend:
+    """Отдаёт заданный ответ; dc — на какой DC ушёл запрос."""
+
+    def __init__(self, answer):
+        self.answer, self.dcs, self.is_up = answer, [], True
+
+    def dc(self):
+        return 2, "149.154.167.51", 443
+
+    def connected(self):
+        return True
+
+    async def send(self, request, dc=None):
+        self.dcs.append(dc)
+        return self.answer
+
+
+def through_daemon(request, answer, dc=None):
+    """(ответ процесса, что получил клиент, DC)"""
+    b = AnswerBackend(answer)
+    d = tgd.Daemon(b, run_dir=tempfile.mkdtemp(), idle_hours=0)
+    d.ready_at = d.last_ok = time.time()
+    message = {"id": 1, "op": "call", "req": base64.b64encode(bytes(request)).decode(), **({"dc": dc} if dc is not None else {})}
+    reply = asyncio.run(d.call(message))
+    got = request.read_result(BinaryReader(base64.b64decode(reply["ok"]))) if "ok" in reply else None
+    return reply, got, b.dcs
+
+
+NO_PEOPLE = {"GetBroadcastStats", "GetMessageStats", "LoadAsyncGraph", "GetAllStickers"}  # в этих ответах людей и сообщений нет
+check("777000: проверен ответ каждого нового запроса", set(service_answers) - {"GetParticipants (исключённые)"} == set(READS) - NO_PEOPLE)
+for name, (answer, left) in service_answers.items():
+    request = READS[name]() if name in READS else functions.channels.GetParticipantsRequest(
+        channel=CHAN, filter=types.ChannelParticipantsKicked(q=""), offset=0, limit=100, hash=0)
+    reply, got, _ = through_daemon(request, answer)
+    raw = base64.b64decode(reply.get("ok", ""))
+    check(f"777000 вырезан из ответа, остальное цело: {name}", got is not None and left(got) and SERVICE_BYTES not in raw and not leaks(got)
+          and [u.id for u in got.users] == [5])
+    if got is None:
+        print("   ", reply)
+own = [event(i, 5, types.ChannelAdminLogEventActionChangeTitle("а", "б")) for i in (8, 9)]
+cut = [event(i, SERVICE, types.ChannelAdminLogEventActionParticipantJoin()) for i in (1, 2)]
+
+
+def log_reply(events, limit=100):
+    reply, got, _ = through_daemon(READS["GetAdminLog"](limit=limit), types.channels.AdminLogResults(events=list(events), chats=[], users=[]))
+    return {k: v for k, v in reply.items() if k != "ok"}, len(got.events)
+
+
+check("журнал админов: у короткой страницы метка одна и та же, вырезано ли что-то; счёта вырезанного нет; пустая и полная — без метки",
+      log_reply(own) == log_reply([*own, *cut]) == log_reply([*own, cut[0]]) == ({"partial": True}, 2)
+      and log_reply(cut) == log_reply(cut[:1]) == ({"partial": True}, 0) and log_reply([]) == ({}, 0) and log_reply(own, 2) == ({}, 2))
+reply, got, dcs = through_daemon(READS["GetBroadcastStats"](), graph(), dc=4)
+check("статистика: запрос уходит на указанный DC", dcs == [4] and got is not None)
+for name in ("GetAdminLog", "GetContacts", "GetPeerStories"):
+    reply, got, dcs = through_daemon(READS[name](), graph(), dc=4)
+    check(f"другой DC — только скачивание и статистика: {name} — отказ", got is None and dcs == [])
+
 try:
     tgd.parse_request(struct.pack("<I", 0x3072CFA1) + b"\x04abcd\x00\x00\x00")
     ok = False
@@ -770,7 +967,7 @@ b = LiveBackend([errors.UserDeactivatedError(None)])
 d = live_daemon(b)
 res = asyncio.run(through_client(d, [history_request()]))
 check("п. 1: UserDeactivated — тоже «сессия не принята»", isinstance(res[0], errors.UserDeactivatedError) and d.auth_lost)
-b = LiveBackend([errors.AuthKeyUnregisteredError(None), types.upload.File(type=types.storage.FileUnknown(), mtime=1, bytes=b"x")])
+b = LiveBackend([errors.AuthKeyUnregisteredError(None), errors.AuthKeyUnregisteredError(None), types.upload.File(type=types.storage.FileUnknown(), mtime=1, bytes=b"x")])
 d = live_daemon(b)
 fl = types.InputDocumentFileLocation(id=1, access_hash=2, file_reference=b"r", thumb_size="")
 
@@ -781,8 +978,9 @@ async def other_dc():
 
 
 res = asyncio.run(other_dc())
-check("п. 1: 401 на чужом DC (перенос входа при скачивании) — не отзыв сессии",
-      res[0].get("rpc", {}).get("code") == 401 and d.auth_lost is None and "ok" in res[1])
+check("п. 1: 401 на чужом DC (перенос входа при скачивании) — один повтор и не отзыв сессии",
+      res[0].get("rpc", {}).get("code") == 401 and d.auth_lost is None and "ok" in res[1]
+      and b.sent == ["GetFileRequest"] * 2 + ["GetHistoryRequest"])
 tgd.state_save({})
 
 # Telethon сдался после обрыва сети: процесс переподключается сам, чтение повторяется один раз
@@ -2178,6 +2376,168 @@ check("скачивание с другого DC: оборвавшийся от�
       answers == ["new", "new"] and made == [4])
 check("перед подключением: нет старого ping, очередь пуста, собственные повторы Telethon выключены",
       ping is None and queued == 0 and auto is False)
+
+
+class ForeignSender(FakeSender):
+    """Соединение к чужому DC: answer — ответ, ошибка или корутина."""
+
+    def __init__(self, answer):
+        super().__init__("dc4")
+        self.answer, self.closed = answer, 0
+
+    def is_connected(self):
+        return not self.closed
+
+    async def send(self, request):
+        self.got.append(request)
+        r = await self.answer() if callable(self.answer) else self.answer
+        if isinstance(r, BaseException):
+            raise r
+        return r
+
+    async def disconnect(self):
+        self.closed += 1
+
+
+def foreign_backend(*answers):
+    """(TelegramBackend, открытые соединения к чужому DC, ожидания очереди на подключение). Ошибка с tg_transfer — отказ самого переноса."""
+    bk, made, gates, plan = tgd.TelegramBackend(1, "x", ""), [], [], list(answers)
+
+    async def create(dc):
+        a = plan.pop(0)
+        made.append(ForeignSender(a))
+        if getattr(a, "tg_transfer", False):
+            raise a
+        return made[-1]
+
+    async def wait():
+        gates.append(len(made))
+
+    bk.client._create_exported_sender = create
+    bk.client.session.set_dc(2, "1.1.1.1", 443)
+    bk.client._sender = FakeSender("home")
+    bk.connected = lambda: True
+    return bk, made, gates, wait
+
+
+def with_gate(wait, coro):
+    saved, tgd.GATE.wait = tgd.GATE.wait, wait
+    try:
+        return asyncio.run(coro)
+    finally:
+        tgd.GATE.wait = saved
+
+
+ONE_FILE = types.upload.File(type=types.storage.FileUnknown(), mtime=1, bytes=b"x")
+bk, made, gates, wait = foreign_backend(errors.AuthKeyUnregisteredError(None), ONE_FILE)
+d = live_daemon(bk)
+r = with_gate(wait, d.call(call_msg(file_part, 4)))
+check("чужой DC не принял вход: соединение закрыто и убрано, повтор — на новом, через общую очередь подключений", "ok" in r
+      and [(len(s.got), s.closed) for s in made] == [(1, 1), (1, 0)] and gates == [0, 1] and bk.client._borrowed_senders[4][1] is made[1]
+      and not bk._stale and d.auth_lost is None and not bk.client._sender.got)
+bk, made, gates, wait = foreign_backend(errors.UserDeactivatedError(None), errors.UserDeactivatedError(None), ONE_FILE)
+d = live_daemon(bk)
+r = with_gate(wait, d.call(call_msg(file_part, 4)))
+check("чужой DC не принял вход дважды: третьей попытки нет, оба соединения закрыты, сессия не потеряна", r.get("rpc", {}).get("code") == 401
+      and [(len(s.got), s.closed) for s in made] == [(1, 1), (1, 1)] and not bk.client._borrowed_senders and d.auth_lost is None)
+refused_transfer = errors.AuthKeyUnregisteredError(None)
+refused_transfer.tg_transfer = True
+bk, made, gates, wait = foreign_backend(refused_transfer, ONE_FILE)
+r = with_gate(wait, live_daemon(bk).call(call_msg(file_part, 4)))
+check("не принят сам перенос входа: повтора нет", r.get("rpc", {}).get("code") == 401 and len(made) == 1)
+
+
+async def transfer_marked():
+    """Настоящий _open_dc: Telegram отказал в переносе входа — ошибка помечена, соединение закрыто."""
+    bk, made = tgd.TelegramBackend(1, "x", ""), []
+
+    class Sender(ForeignSender):
+        def __init__(self, *args, **kwargs):
+            super().__init__(None)
+            made.append(self)
+
+        async def connect(self, connection):
+            pass
+
+    class Client:
+        _log = _proxy = _local_addr = None
+
+        async def _get_dc(self, dc):
+            return types.DcOption(id=dc, ip_address="1.1.1.1", port=443)
+
+        def _connection(self, *args, **kwargs):
+            return None
+
+        async def __call__(self, request):
+            raise errors.AuthKeyUnregisteredError(request)
+
+    bk.client = Client()
+    saved, tgd.MTProtoSender = tgd.MTProtoSender, Sender
+    try:
+        await bk._open_dc(4)
+    except errors.AuthKeyUnregisteredError as e:
+        return getattr(e, "tg_transfer", False), made[0].closed
+    finally:
+        tgd.MTProtoSender = saved
+
+
+check("отказ в переносе входа помечен, соединение закрыто", asyncio.run(transfer_marked()) == (True, 1))
+
+
+async def parallel_stale():
+    """Два запроса на одном соединении: первому — 401, второй ещё ждёт ответа."""
+    first, late = asyncio.Event(), asyncio.Event()
+
+    async def answer():
+        if not first.is_set():
+            first.set()
+            return errors.AuthKeyUnregisteredError(None)
+        await late.wait()
+        return "второй"
+
+    bk, made, _, wait = foreign_backend(answer, "новое")
+    tgd.GATE.wait = wait
+    a, b_ = asyncio.create_task(bk.send(file_part, 4)), asyncio.create_task(bk.send(file_part, 4))
+    refused = (await asyncio.gather(a, return_exceptions=True))[0]
+    again = await bk.send(file_part, 4)
+    open_while_busy = made[0].closed
+    late.set()
+    return refused, again, open_while_busy, await b_, [s.closed for s in made], bk._stale, bk.client._borrowed_senders[4][0]._n
+
+
+_wait = tgd.GATE.wait
+refused, again, busy, second, closed, stale, n = asyncio.run(parallel_stale())
+tgd.GATE.wait = _wait
+check("чужой DC: 401 у одного запроса не рвёт соседний на том же соединении — закрывает последний, новое не тронуто",
+      isinstance(refused, errors.AuthKeyUnregisteredError) and (again, busy, second, closed, stale, n) == ("новое", 0, "второй", [1, 0], {}, 0))
+
+
+async def cancelled_return(answer):
+    """Запрос отменён, пока ждёт блокировку, чтобы вернуть соединение: (ошибка, счётчик занятости, закрыто раз, _stale, незаконченные)."""
+    replied = asyncio.Event()
+
+    async def reply():
+        await bk.client._borrow_sender_lock.acquire()  # блокировку занял кто-то другой, например уборка Telethon
+        replied.set()
+        return answer
+
+    bk, made, _, wait = foreign_backend(reply)
+    tgd.GATE.wait = wait
+    task = asyncio.create_task(bk.send(file_part, 4))
+    await replied.wait()
+    await asyncio.sleep(0.02)
+    task.cancel()
+    error = (await asyncio.gather(task, return_exceptions=True))[0]
+    bk.client._borrow_sender_lock.release()
+    await asyncio.sleep(0.02)
+    held = bk.client._borrowed_senders.get(4)
+    return type(error), held and held[0]._n, made[0].closed, bk._stale, len(bk._returning)
+
+
+returned = [asyncio.run(cancelled_return(a)) for a in (ONE_FILE, errors.AuthKeyUnregisteredError(None))]
+tgd.GATE.wait = _wait
+check("чужой DC: запрос отменён в ожидании блокировки — соединение возвращено, а с непринятым входом закрыто и убрано",
+      returned == [(asyncio.CancelledError, 0, 0, {}, 0), (asyncio.CancelledError, None, 1, {}, 0)])
 
 
 async def cancelled_request():
@@ -4553,7 +4913,7 @@ _prof = _profs[inst_mod.PROFILE_FILE]
 check("окна Терминала для приложения: первый вход, вход по QR, запуск после сбоев, перезапуск — ровно по одной команде из корневой установки",
       {n: p["CommandString"] for n, p in _profs.items() if n != inst_mod.PROFILE_FILE}
       == {"tg-read-setup.terminal": "/R/bin/tg-readd setup", "tg-read-login.terminal": "/R/bin/tg-readd login --qr",
-          "tg-read-reset.terminal": "/R/bin/tg-readd reset", "tg-read-restart.terminal": "/R/bin/tg-readd activate"} and all(p["RunCommandAsShell"] is True for p in _profs.values()))
+          "tg-read-reset.terminal": "/R/bin/tg-readd reset", "tg-read-access.terminal": "/R/bin/tg-readd access", "tg-read-restart.terminal": "/R/bin/tg-readd activate"} and all(p["RunCommandAsShell"] is True for p in _profs.values()))
 check("профиль .terminal: окно сразу выполняет ровно «/R/bin/tg-readd-update --latest» вместо оболочки (RunCommandAsShell = true: "
       "~/.zshrc не читается), окно не закрывается после команды",
       _prof["CommandString"] == "/R/bin/tg-readd-update --latest" and _prof["RunCommandAsShell"] is True
@@ -4976,6 +5336,10 @@ check("скилл и README: нигде не просят нажать «Раз�
       "нажмите «Разрешить»" not in skill and "жмёт «Разрешить»" not in skill and "«Отказать»" in skill and "«Отказать»" in readme
       and "Разрешать всегда" in readme)
 check("скилл: процесс поднимается kickstart без вопросов к пользователю (окон нет)", "tg-readd kickstart" in skill and "ничего не просит у пользователя" in skill)
+release = re.search(r"<key>CFBundleShortVersionString</key>\s*<string>([^<]+)", (ROOT / "app/mac/Resources/Info.plist").read_text(encoding="utf-8"))[1]
+check("версия выпуска одна: приложение, служба и клиент", release == tgd.VERSION
+      and f'app_version="{release}"' in (ROOT / "tg_read.py").read_text(encoding="utf-8"))
+
 # --- H1: манифест SHA256SUMS и доставка установщика (второй канал) ---------------------------------------------------------------------
 
 sums_path = ROOT / "install" / "SHA256SUMS"
@@ -4986,7 +5350,8 @@ check("SHA256SUMS актуален: совпадает с пересчётом �
 check("PYTHON_MODULE_FILES покрывает всё, что ставит root: install.py, fetch_deps.py, python-standalone.txt, plist, acl-test.sh, хранитель, acl-probe.c, tg_readd.py, lock",
       set(inst_mod.PYTHON_MODULE_FILES) == {"install/install.py", "install/fetch_deps.py", "install/python-standalone.txt",
                                             "install/local.tg-read.daemon.plist.in", "install/acl-test.sh", "keyguard/tg-keyguard.c",
-                                            "keyguard/acl-probe.c", "tg_readd.py", "tg_readd.py.lock",
+                                            "keyguard/acl-probe.c", "keyguard/tg-confirm.m", "install/local.tg-read.confirm.policy",
+                                            "tg_readd.py", "tg_access.py", "tg_readd.py.lock",
                                             "install/update_check.py", "tg_readd_linux.py", "install/install_linux.py",
                                             "install/tg-readd.service.in", "install/tg-readd.socket.in"})
 
@@ -5017,6 +5382,11 @@ Path(f"{mf_src}/tg_readd.py").write_text("содержимое tg_readd.py")
 lines = Path(f"{mf_src}/install/SHA256SUMS").read_text().splitlines(keepends=True)
 Path(f"{mf_src}/install/SHA256SUMS").write_text("".join(ln for ln in lines if "keyguard/tg-keyguard.c" not in ln))
 new_sums = hashlib.sha256(Path(f"{mf_src}/install/SHA256SUMS").read_bytes()).hexdigest()
+os.rename(f"{mf_src}/tg_access.py", f"{mf_src}/away")
+older = manifest_result(sums=new_sums)
+os.rename(f"{mf_src}/away", f"{mf_src}/tg_access.py")
+check("verify_manifest: коммит старше установщика (нет его файла) — понятный отказ, а не трассировка", "нет tg_access.py" in older
+      and "старше установщика" in older and "make_sums.py --command" in older)
 check("verify_manifest: в манифесте нет записи для нужного файла — остановка", "нет записи для keyguard/tg-keyguard.c" in manifest_result(sums=new_sums))
 
 check("блок установки из README после sudo-звена сам выполняет tg-readd setup (lock-key или login внутри, без вопросов)",
@@ -5568,6 +5938,994 @@ res, cut = scrubbed(types.messages.Messages(topics=[], messages=[
     chats=[], users=[]))
 check("getSavedHistory/Избранное: сообщение с saved_peer_id 777000 вырезано", [m.id for m in res.messages] == [4]
       and not leaks(res))
+
+# --- режимы доступа: read, write, full (tg_access.py) -----------------------------------------------------------------------
+ac = tgd.tg_access
+check("режимы: наборы WRITE и MANAGE у клиента и процесса совпадают и не пересекаются с чтением",
+      tg.WRITE == ac.WRITE and tg.MANAGE == ac.MANAGE and not (ac.WRITE | ac.MANAGE) & (tgd.WIRE | client_sets) and not ac.WRITE & ac.MANAGE)
+check("режимы: команды клиента вместе открывают ровно WRITE и MANAGE", set().union(*tg.WRITE_COMMANDS.values()) == ac.WRITE | ac.MANAGE)
+check("режимы: read ничего не добавляет, write — WRITE, full — всё; поля описаны для каждого запроса",
+      ac.EXTRA == {"read": set(), "write": ac.WRITE, "full": ac.WRITE | ac.MANAGE} and set(ac.FIELDS) == ac.WRITE | ac.MANAGE)
+check("режимы: названия и пределы у клиента и процесса одни", tg.ACCESS_MODES == ac.MODES and tg.ACCESS_NAMES == ac.MODE_NAMES
+      and (tg.DELETE_MAX, tg.PEOPLE_MAX) == (ac.DELETE_MAX, ac.PEOPLE_MAX) and set(tg.ADMIN_RIGHTS.values()) == set(ac.ADMIN_RIGHTS))
+never_write = NEVER | {"messages.ForwardMessagesRequest", "messages.DeleteHistoryRequest", "channels.DeleteHistoryRequest", "messages.DeleteChatRequest",
+                       "channels.DeleteChannelRequest", "channels.EditCreatorRequest", "upload.SaveFilePartRequest", "messages.SendMediaRequest",
+                       "messages.SendMultiMediaRequest", "messages.UploadMediaRequest", "messages.GetBotCallbackAnswerRequest",
+                       "messages.SendScheduledMessagesRequest", "messages.SendInlineBotResultRequest", "account.UpdateProfileRequest",
+                       "messages.SendPaidReactionRequest", "messages.StartBotRequest", "channels.DeleteParticipantHistoryRequest"}
+check("режимы: пересылка, удаление истории и чатов, передача владения, файлы, профиль, оплата, голоса и боты — ни в одном режиме",
+      not never_write & (ac.EXTRA["full"] | tgd.WIRE))
+check("режимы: каждый видимый другим запрос либо спрашивает о новом чате, либо назван исключением; исключение одно — «прочитано»",
+      ac.VISIBLE <= ac.FIRST_CONTACT | ac.NO_QUESTION and not ac.FIRST_CONTACT & ac.NO_QUESTION
+      and ac.NO_QUESTION == {"messages.ReadHistoryRequest", "channels.ReadHistoryRequest"} and "messages.SendReactionRequest" in ac.FIRST_CONTACT)
+
+VASYA, STRANGER = types.InputPeerUser(5, 55), types.InputPeerUser(6, 66)
+CHAN = types.InputChannel(123, 11)
+F, C = functions.messages, functions.channels
+rights = types.ChatBannedRights
+GOOD = {  # по одному годному запросу каждого вида
+    "messages.SendMessageRequest": lambda **k: F.SendMessageRequest(**{"peer": VASYA, "message": "привет", "no_webpage": True, "random_id": 7, **k}),
+    "messages.EditMessageRequest": lambda **k: F.EditMessageRequest(**{"peer": VASYA, "id": 3, "message": "правка", "no_webpage": True, **k}),
+    "messages.SendReactionRequest": lambda **k: F.SendReactionRequest(**{"peer": VASYA, "msg_id": 3, "reaction": [types.ReactionEmoji("👍")], **k}),
+    "messages.ReadHistoryRequest": lambda **k: F.ReadHistoryRequest(**{"peer": VASYA, "max_id": 3, **k}),
+    "channels.ReadHistoryRequest": lambda **k: C.ReadHistoryRequest(**{"channel": CHAN, "max_id": 3, **k}),
+    "messages.SaveDraftRequest": lambda **k: F.SaveDraftRequest(**{"peer": VASYA, "message": "набросок", "no_webpage": True, **k}),
+    "messages.DeleteMessagesRequest": lambda **k: F.DeleteMessagesRequest(**{"id": [3], "revoke": True, **k}),
+    "channels.DeleteMessagesRequest": lambda **k: C.DeleteMessagesRequest(**{"channel": CHAN, "id": [3], **k}),
+    "messages.UpdatePinnedMessageRequest": lambda **k: F.UpdatePinnedMessageRequest(**{"peer": VASYA, "id": 3, **k}),
+    "messages.EditChatTitleRequest": lambda **k: F.EditChatTitleRequest(**{"chat_id": 20, "title": "Новое", **k}),
+    "channels.EditTitleRequest": lambda **k: C.EditTitleRequest(**{"channel": CHAN, "title": "Новое", **k}),
+    "messages.EditChatAboutRequest": lambda **k: F.EditChatAboutRequest(**{"peer": types.InputPeerChat(20), "about": "о чём", **k}),
+    "messages.AddChatUserRequest": lambda **k: F.AddChatUserRequest(**{"chat_id": 20, "user_id": types.InputUser(5, 55), "fwd_limit": 0, **k}),
+    "channels.InviteToChannelRequest": lambda **k: C.InviteToChannelRequest(**{"channel": CHAN, "users": [types.InputUser(5, 55)], **k}),
+    "messages.DeleteChatUserRequest": lambda **k: F.DeleteChatUserRequest(**{"chat_id": 20, "user_id": types.InputUser(5, 55), **k}),
+    "channels.EditBannedRequest": lambda **k: C.EditBannedRequest(**{"channel": CHAN, "participant": VASYA,
+                                                                     "banned_rights": rights(until_date=None, view_messages=True), **k}),
+    "channels.EditAdminRequest": lambda **k: C.EditAdminRequest(**{"channel": CHAN, "user_id": types.InputUser(5, 55),
+                                                                  "admin_rights": types.ChatAdminRights(pin_messages=True), "rank": "", **k}),
+    "messages.CreateChatRequest": lambda **k: F.CreateChatRequest(**{"users": [types.InputUser(5, 55)], "title": "Группа", **k}),
+    "channels.CreateChannelRequest": lambda **k: C.CreateChannelRequest(**{"title": "Канал", "about": "", "broadcast": True, **k}),
+    "channels.JoinChannelRequest": lambda **k: C.JoinChannelRequest(**{"channel": CHAN, **k}),
+    "channels.LeaveChannelRequest": lambda **k: C.LeaveChannelRequest(**{"channel": CHAN, **k}),
+}
+
+
+def wire(request):
+    """Запрос глазами процесса: байты по сокету и обратно."""
+    with BinaryReader(bytes(request)) as reader:
+        return reader.tgread_object()
+
+
+def allowed(request, mode):
+    """Пропустил ли бы процесс запрос в этом режиме (без вопросов человеку и лимитов)."""
+    try:
+        inner = tgd.check_wire(request, tgd.WIRE | ac.EXTRA[mode])
+        if tgd.request_name(inner) in ac.EXTRA[mode]:
+            tgd.check_write(request, inner)
+        return True
+    except ac.Refused:
+        return False
+
+
+check("режимы: каждый запрос проходит только в своём режиме", set(GOOD) == ac.WRITE | ac.MANAGE and all(
+    (allowed(wire(make()), "read"), allowed(wire(make()), "write"), allowed(wire(make()), "full")) == (False, n in ac.WRITE, True) for n, make in GOOD.items()))
+check("режимы: внутри экспорта (InvokeWithTakeout) запись отклоняется, чтение — нет",
+      not any(allowed(functions.InvokeWithTakeoutRequest(1, make()), "full") for make in GOOD.values())
+      and allowed(functions.InvokeWithTakeoutRequest(1, history_request()), "full")
+      and not allowed(functions.InvokeWithoutUpdatesRequest(functions.InvokeWithTakeoutRequest(1, GOOD["messages.SendMessageRequest"]())), "full"))
+service_peer, service_user = types.InputPeerUser(SERVICE, 1), types.InputUser(SERVICE, 1)
+check("режимы: служебный чат 777000 закрыт и для записи", not any(allowed(wire(r), "full") for r in (
+    GOOD["messages.SendMessageRequest"](peer=service_peer), GOOD["messages.EditMessageRequest"](peer=service_peer),
+    GOOD["messages.SendReactionRequest"](peer=service_peer), GOOD["messages.ReadHistoryRequest"](peer=service_peer),
+    GOOD["messages.SaveDraftRequest"](peer=service_peer), GOOD["messages.UpdatePinnedMessageRequest"](peer=service_peer),
+    GOOD["messages.AddChatUserRequest"](user_id=service_user), GOOD["channels.InviteToChannelRequest"](users=[service_user]),
+    GOOD["channels.EditAdminRequest"](user_id=service_user), GOOD["channels.EditBannedRequest"](participant=service_peer))))
+
+# Каждое поле каждого запроса, которого нет в закрытом списке: любое непустое значение — отказ
+_loose, _tried = [], 0
+for n, make in GOOD.items():
+    for field in vars(make()):
+        if field.startswith("_") or field in ac.FIELDS[n]:
+            continue
+        for value in (True, 1, "x", [types.InputMediaEmpty()]):
+            r = make()
+            setattr(r, field, value)
+            _tried += 1
+            with contextlib.suppress(ac.Refused):
+                ac.check_fields(n, r)
+                _loose.append((n, field, value))
+check("поля: незнакомое непустое поле — отказ, у всех запросов", _tried > 100 and not _loose)
+_known = {"schedule_date", "schedule_repeat_period", "send_as", "reply_markup", "effect", "allow_paid_stars", "suggested_post", "quick_reply_shortcut",
+          "entities", "background", "silent", "noforwards", "update_stickersets_order", "invert_media", "allow_paid_floodskip", "clear_draft", "rich_message"}
+check("поля: у send закрыты отложенная отправка, send_as, кнопки, эффект, оплата, разметка",
+      _known <= set(vars(GOOD["messages.SendMessageRequest"]())) - set(ac.FIELDS["messages.SendMessageRequest"]))
+odd = {
+    "поле будущего слоя": ("messages.SendMessageRequest", {}, {"new_paid_thing": 5}),
+    "предпросмотр ссылок": ("messages.SendMessageRequest", {"no_webpage": None}, {}),
+    "random_id 0": ("messages.SendMessageRequest", {}, {"random_id": 0}),
+    "пустой текст": ("messages.SendMessageRequest", {"message": " \n"}, {}),
+    "текст длиннее 4096": ("messages.SendMessageRequest", {"message": "я" * 4097}, {}),
+    "ответ на историю": ("messages.SendMessageRequest", {"reply_to": types.InputReplyToStory(peer=VASYA, story_id=1)}, {}),
+    "ответ с цитатой": ("messages.SendMessageRequest", {"reply_to": types.InputReplyToMessage(3, quote_text="x")}, {}),
+    "ответ из другого чата": ("messages.SendMessageRequest", {"reply_to": types.InputReplyToMessage(3, reply_to_peer_id=STRANGER)}, {}),
+    "вложение в правке": ("messages.EditMessageRequest", {"media": types.InputMediaEmpty()}, {}),
+    "платная реакция": ("messages.SendReactionRequest", {"reaction": [types.ReactionPaid()]}, {}),
+    "две реакции": ("messages.SendReactionRequest", {"reaction": [types.ReactionEmoji("👍")] * 2}, {}),
+    "шесть сообщений за раз": ("messages.DeleteMessagesRequest", {"id": [1, 2, 3, 4, 5, 6]}, {}),
+    "отрицательный id": ("messages.DeleteMessagesRequest", {"id": [-1]}, {}),
+    "без сообщений": ("channels.DeleteMessagesRequest", {"id": []}, {}),
+    "история участника": ("messages.DeleteChatUserRequest", {"revoke_history": True}, {}),
+    "права назначать админов": ("channels.EditAdminRequest", {"admin_rights": types.ChatAdminRights(add_admins=True)}, {}),
+    "анонимный админ": ("channels.EditAdminRequest", {"admin_rights": types.ChatAdminRights(anonymous=True)}, {}),
+    "звание админа": ("channels.EditAdminRequest", {"rank": "владелец"}, {}),
+    "частичный запрет": ("channels.EditBannedRequest", {"banned_rights": rights(until_date=None, send_messages=True)}, {}),
+    "шесть человек": ("messages.CreateChatRequest", {"users": [types.InputUser(5, 55)] * 6}, {}),
+    "самоудаление в новой группе": ("messages.CreateChatRequest", {"ttl_period": 60}, {}),
+}
+_passed = []
+for label, (n, args, extra) in odd.items():
+    r = GOOD[n](**args)
+    for k, v in extra.items():
+        setattr(r, k, v)
+    with contextlib.suppress(ac.Refused):
+        ac.check_fields(n, r)
+        _passed.append(label)
+check(f"поля: недопустимые значения отклонены ({', '.join(odd)})", not _passed)
+
+# файл режима
+ac.TRUSTED_UID = os.getuid()
+adir = tempfile.mkdtemp(dir=WORK_TMP)
+os.chmod(adir, 0o755)
+apath = adir + "/etc/access"
+check("файл режима: нет файла — read, без замечания", ac.read_mode(apath) == ("read", ""))
+_modes = []
+for m in ac.MODES:
+    ac.write_mode(apath, m)
+    _modes.append(ac.read_mode(apath) == (m, "") and stat.S_IMODE(os.stat(apath).st_mode) == 0o644 and os.listdir(adir + "/etc") == ["access"])
+check("файл режима: записан и прочитан, права 644, временных файлов нет", all(_modes))
+try:
+    ac.write_mode(apath, "root")
+    _bad_mode = False
+except ValueError:
+    _bad_mode = ac.read_mode(apath)[0] == "full"
+check("файл режима: незнакомое слово не записывается, прежний режим цел", _bad_mode)
+
+
+def spoiled(prepare):
+    """(режим, есть ли замечание) после порчи файла; потом всё на место."""
+    if os.path.lexists(apath):
+        os.unlink(apath)
+    Path(apath).write_text("full\n")
+    os.chmod(apath, 0o644)
+    prepare()
+    try:
+        mode, note = ac.read_mode(apath)
+        return mode, bool(note)
+    finally:
+        ac.TRUSTED_UID = os.getuid()
+        os.chmod(adir + "/etc", 0o755)
+
+
+def as_link():
+    os.rename(apath, adir + "/real")
+    os.symlink(adir + "/real", apath)
+
+
+check("файл режима: пока цел — full (иначе следующая проверка ничего не значит)", spoiled(lambda: None) == ("full", False))
+check("файл режима: чужое слово, лишний текст, пустой, запись другим, чужой владелец, ссылка, канал, открытая папка — read с замечанием", all(
+    spoiled(p) == ("read", True) for p in (
+        lambda: Path(apath).write_text("admin\n"), lambda: Path(apath).write_text("full\nfull\n"), lambda: Path(apath).write_text(" full"),
+        lambda: Path(apath).write_text(""), lambda: Path(apath).write_bytes(b"\xff\xfe"), lambda: os.chmod(apath, 0o666), lambda: os.chmod(apath, 0o664),
+        lambda: setattr(ac, "TRUSTED_UID", os.getuid() + 1), as_link, lambda: (os.unlink(apath), os.mkfifo(apath)),
+        lambda: os.chmod(adir + "/etc", 0o777))))
+os.unlink(apath)
+os.mkdir(adir + "/etc2", 0o755)
+os.chmod(adir + "/etc2", 0o777)
+try:
+    ac.write_mode(adir + "/etc2/access", "full")
+    _open_dir = False
+except SystemExit:
+    _open_dir = os.listdir(adir + "/etc2") == []
+check("файл режима: в папку, открытую на запись другим, не пишется", _open_dir)
+
+# обновление: папка установки подменяется целиком, режим переезжает в новую
+inst_mod.TRUSTED_UID = os.getuid()
+
+
+def kept(word, spoil=lambda path: None):
+    old_root, tree = tempfile.mkdtemp(dir=WORK_TMP), tempfile.mkdtemp(dir=WORK_TMP)
+    os.chmod(old_root, 0o755)
+    for x in (old_root, tree):
+        os.mkdir(x + "/etc", 0o755)
+        os.chmod(x + "/etc", 0o755)
+    if word is not None:
+        Path(old_root, "etc/access").write_text(word)
+        os.chmod(old_root + "/etc/access", 0o644)
+    spoil(old_root + "/etc/access")
+    if word is not None:
+        os.utime(old_root + "/etc/access", (1_700_000_000, 1_700_000_000))
+    said = inst_mod.keep_access(old_root, tree)
+    new = Path(tree, "etc/access")
+    if new.exists() and new.stat().st_mtime != 1_700_000_000:
+        return said, "время записи режима изменилось"
+    return said, new.read_text() if new.exists() else None
+
+
+check("install.py: обновление переносит режим; испорченный, чужой или отсутствующий файл не переносит (станет read)",
+      kept("write\n") == ("write", "write\n") and kept("full\n") == ("full", "full\n")
+      and [kept(None), kept("admin\n"), kept("full"), kept("full\n", lambda p: os.chmod(p, 0o666))] == [("", None)] * 4)
+inst_mod.TRUSTED_UID = 0
+_body = inspect.getsource(inst_mod._install_in)
+check("install.py: перенос режима — до подмены папки; окно подтверждения собирается и проверяется, как хранитель",
+      0 < _body.index("keep_access(") < _body.index("os.rename(") and "keyguard/tg-confirm.m" in _body and '"tg-confirm", "окна подтверждения"' in _body)
+confirm_src = (ROOT / "keyguard/tg-confirm.m").read_text(encoding="utf-8")
+check("окно macOS: вход владельца (Touch ID или пароль), текст из stdin, ключа не касается", "LAPolicyDeviceOwnerAuthentication" in confirm_src
+      and "SecItem" not in confirm_src and "Keychain" not in confirm_src and "STDIN_FILENO" in confirm_src)
+
+# --- окно и ворота (Gate) на подставном Telegram
+me_user = types.User(id=1, access_hash=1, first_name="Артём", is_self=True)
+vasya_user = types.User(id=5, access_hash=55, first_name="Вася", username="vasya")
+stranger = types.User(id=6, access_hash=66, first_name="Чужой")
+chan = types.Channel(id=123, access_hash=11, title="Канал", photo=types.ChatPhotoEmpty(), date=now, megagroup=True)
+small = types.Chat(id=20, title="Семья", photo=types.ChatPhotoEmpty(), participants_count=3, date=now, version=1)
+sent_update = types.UpdateShortSentMessage(id=77, pts=1, pts_count=1, date=now)
+
+
+def note(mid, text="", user=5, out=False, **kw):
+    return types.Message(id=mid, peer_id=types.PeerUser(user), date=now, message=text, out=out, **kw)
+
+
+class WriteBackend(LiveBackend):
+    """Отвечает на вопросы процесса о чатах и сообщениях и помнит пишущие запросы целиком."""
+
+    def __init__(self, wrote=(), store=(), outcome=(), talk=None):
+        super().__init__([])
+        self.talk = talk  # история личного чата, новые первыми; None — по wrote
+        self.wrote, self.store = set(wrote), {m.id: m for m in store}  # чаты, где владелец уже писал; сообщения
+        self.outcome, self.done, self.asked = list(outcome), [], []
+        self.people = {5: vasya_user, 6: stranger, 1: me_user}
+
+    async def send(self, request, dc=None):
+        r = tgd.unwrap(request)
+        n = tgd.request_name(r)
+        if n in ac.WRITE | ac.MANAGE:
+            self.done.append(r)
+            x = self.outcome.pop(0) if self.outcome else sent_update
+            if callable(x):
+                x = x(self)
+            if isinstance(x, BaseException):
+                raise x
+            return x
+        if not self.is_up:
+            raise ConnectionError("disconnected")
+        self.asked.append(n)
+        users, chats = list(self.people.values()), [chan, small]
+        if n == "users.GetUsersRequest":
+            return [self.people[u.user_id] for u in r.id if u.user_id in self.people]
+        if n == "channels.GetChannelsRequest" or n == "messages.GetChatsRequest":
+            return types.messages.Chats(chats=chats)
+        if n in ("messages.GetMessagesRequest", "channels.GetMessagesRequest"):
+            return types.messages.Messages(messages=[self.store.get(i.id, types.MessageEmpty(id=i.id, peer_id=None)) for i in reversed(r.id)],
+                                           chats=chats, users=users, topics=[])
+        if n in ("messages.SearchRequest", "messages.GetHistoryRequest"):
+            self.search = r
+            mine = [note(1, "моё", out=True)] if ac.peer_key(r.peer) in self.wrote else []
+            if n == "messages.SearchRequest":  # автора сервер отбирает только в группах и каналах
+                return types.messages.Messages(messages=mine, chats=[], users=users, topics=[])
+            talk = mine if self.talk is None else self.talk
+            page = [m for m in talk if not r.offset_id or m.id < r.offset_id][:r.limit]
+            kind = {} if len(talk) <= r.limit else {"count": len(talk)}
+            return (types.messages.MessagesSlice if kind else types.messages.Messages)(messages=page, chats=[], users=users, topics=[], **kind)
+        return empty_history()
+
+
+def units16(s):
+    return len(s.encode("utf-16-le")) // 2
+
+
+class Human:
+    """Человек у окна: answers — ответы по порядку (потом «да»); shown — что он видел, raw — вместе со знаками направления."""
+
+    def __init__(self, *answers):
+        self.answers, self.shown, self.raw = list(answers), [], []
+
+    async def __call__(self, text, client):
+        self.raw.append(text)
+        self.shown.append(ac.plain(text))
+        return self.answers.pop(0) if self.answers else ac.YES
+
+
+WROTE = {ac.peer_key(VASYA)}
+ac.SEND_PAUSE = 0  # паузы между отправками — отдельной проверкой
+
+
+class Memory:
+    """Счётчики без диска; saved — что «прочитано», failing — запись не удаётся."""
+
+    def __init__(self, saved=None, failing=False):
+        self.saved, self.failing, self.kept, self.dropped = saved, failing, [], False
+
+    def load(self):
+        return self.saved
+
+    def save(self, data):
+        if self.failing:
+            raise OSError(28, "No space left on device")
+        self.kept.append(data)
+
+    def drop(self):
+        self.dropped = True
+
+
+KEY = ac.record_key(b"k" * 256)
+
+
+def disk_record(name, fresh_mode=False, key=KEY):
+    return ac.Record(tgd.run_path(name), key, tgd.state_save, fresh_mode)
+
+
+def fresh():
+    for name in ("limits.main.json", tgd.DENIALS_NAME):
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tgd.run_path(name))
+    disk_window(None, True)  # как после tg-readd access: первый старт пишет подписанные записи
+    ac.Gate(None, None, disk_record("limits.main.json", True), None)
+
+
+def disk_window(human, fresh_mode=False):
+    return ac.Window(human, disk_record(tgd.DENIALS_NAME, fresh_mode))
+
+
+def write_daemon(backend, human, mode="full", window=None, record=None, label=""):
+    d = tgd.Daemon(backend, run_dir=RUN, idle_hours=0, access=mode, window=window or ac.Window(human, Memory()),
+                   record=record or disk_record("limits.main.json"), label=label)
+    d.me_text = "Артём"
+    d.ready_at = d.last_ok = time.time()
+    return d
+
+
+def do(backend, human, *requests, mode="full", daemon=None):
+    """Запросы через настоящий клиент и процесс; на каждый — ответ или исключение."""
+    if daemon is None:
+        fresh()
+        daemon = write_daemon(backend, human, mode)
+    return asyncio.run(through_client(daemon, requests, extra_allowed=ac.WRITE | ac.MANAGE))
+
+
+def refused_with(x, *words):
+    return isinstance(x, tg.ReadOnlyViolation) and all(w in str(x) for w in words)
+
+
+send_vasya, send_new = GOOD["messages.SendMessageRequest"], lambda **k: GOOD["messages.SendMessageRequest"](peer=STRANGER, **k)
+b, h = WriteBackend(WROTE), Human()
+res = do(b, h, *(make() for make in GOOD.values()), mode="read")
+check("read (по умолчанию): ни один пишущий запрос до Telegram не дошёл, окон нет", all(refused_with(r) for r in res) and not b.done and not h.shown
+      and tgd.Daemon(b, run_dir=RUN, idle_hours=0).access == "read" and tgd.Daemon(b, run_dir=RUN, idle_hours=0).gate is None)
+b, h = WriteBackend(WROTE), Human()
+res = do(b, h, *(make() for make in GOOD.values()), mode="write")
+check("write: MANAGE закрыт — до Telegram и окна не дошёл", {tgd.request_name(r) for r in b.done} == ac.WRITE and not h.shown
+      and sum(refused_with(r) for r in res) == len(ac.MANAGE))
+b, h = WriteBackend(WROTE, [note(3, "текст")]), Human()
+b.store[3] = note(3, "текст")
+wanted = [make() for n, make in GOOD.items() if n != "channels.DeleteMessagesRequest"]
+res = do(b, h, *wanted)
+check("full: на каждый запрос MANAGE — одно окно; ушло ровно то, что подтверждено", len(h.shown) == len(ac.MANAGE) - 1
+      and [bytes(x) for x in b.done] == [bytes(wire(x)) for x in wanted])
+check("status: режим виден", write_daemon(b, h, "write").status()["access"] == "write")
+
+# первый контакт
+b, h = WriteBackend(WROTE), Human()
+do(b, h, send_vasya(), send_vasya(random_id=8))
+check("write: в чат, где владелец уже писал, — без окна; поиск своего сообщения один, дальше помнит", not h.shown and len(b.done) == 2
+      and b.asked.count("messages.GetHistoryRequest") == 1 and "messages.SearchRequest" not in b.asked)
+in_group = lambda **k: send_vasya(peer=types.InputPeerChannel(123, 11), **k)  # noqa: E731
+b, h = WriteBackend({ac.peer_key(types.InputPeerChannel(123, 11))}), Human()
+do(b, h, in_group(), in_group(random_id=8))
+check("write: в группе своё сообщение ищет сервер — один запрос с from_id", not h.shown and len(b.done) == 2
+      and b.asked.count("messages.SearchRequest") == 1 and isinstance(b.search.from_id, types.InputPeerSelf) and b.search.limit == 1)
+b, h = WriteBackend(talk=[note(9, "их"), note(8, "пост от имени канала", out=True)]), Human()
+do(b, h, in_group(), in_group(random_id=8))
+check("write: канал и анонимный админ — from_id своих постов не находит, их видно в истории по «исходящее»", not h.shown and len(b.done) == 2
+      and b.asked.count("messages.SearchRequest") == b.asked.count("messages.GetHistoryRequest") == 1)
+b, h = WriteBackend(talk=[note(i, "их") for i in range(500, 0, -1)]), Human()
+do(b, h, in_group())
+check("write: в группе своего нет ни в поиске, ни в трёх страницах истории — окно", len(h.shown) == 1 and "Среди последних 300 сообщений ваших нет" in h.shown[0]
+      and b.asked.count("messages.GetHistoryRequest") == 3)
+b, h = WriteBackend(talk=[note(9, "их последнее"), note(8, "их"), note(7, "моё", out=True)]), Human()
+do(b, h, send_vasya(message="я" * 4096))
+check("write: последнее в личном чате — входящее, раньше есть своё — без окна и без предела 300", not h.shown and len(b.done) == 1)
+
+
+def long_talk(total, own=0):
+    b, h = WriteBackend(talk=[note(i, "x", out=i == own) for i in range(total, 0, -1)]), Human()
+    do(b, h, send_vasya())
+    return h.shown, b.asked.count("messages.GetHistoryRequest")
+
+
+(_far, _far_n), (_third, _third_n), (_all, _all_n), (_even, _even_n) = long_talk(500, 100), long_talk(500, 201), long_talk(250), long_talk(300)
+check("write: своё ищем не дальше 300 сообщений; не нашли, а история длиннее — так и сказано", _far_n == 3 and len(_far) == 1
+      and "Среди последних 300 сообщений ваших нет. Текст" in _far[0] and "ещё не писали" not in _far[0] and (_third, _third_n) == ([], 3))
+check("write: история кончилась, своего нет — «ещё не писали»; дошли до предела, не увидев конца, — нет", _all_n == _even_n == 3
+      and "Среди последних 250" in _all[0] and "Среди последних 300" in _even[0]
+      and all("Вы здесь ещё не писали. Текст" in long_talk(n)[0][0] for n in (0, 40, 200)))
+b, h = WriteBackend(), Human()
+fresh()
+do(b, h, send_new(), daemon=write_daemon(b, h, label="work"))
+check("окно: аккаунтов несколько — сразу после действия назван аккаунт; один — без него", h.shown[0].startswith("отправить сообщение (аккаунт work): личный чат с «")
+      and _far[0].startswith("отправить") and 'label=name if len(ring.accounts) > 1 else ""' in inspect.getsource(tgd.cmd_serve))
+b, h = WriteBackend(), Human()
+b.store[3] = note(3, "их слова", user=6)
+do(b, h, send_new(), send_new(random_id=8), GOOD["messages.EditMessageRequest"](peer=STRANGER), GOOD["messages.SaveDraftRequest"](peer=STRANGER),
+   GOOD["messages.SendReactionRequest"](peer=STRANGER), GOOD["messages.SendReactionRequest"](peer=STRANGER, reaction=[]),
+   GOOD["messages.ReadHistoryRequest"](peer=STRANGER))
+check("write: новый человек — окно каждый раз: отправка, правка, черновик, реакция и её снятие; «прочитано» — без окна",
+      len(h.shown) == 6 and len(b.done) == 7)
+check("окно реакции: чат, автор, дата, начало сообщения и сама реакция; снятие названо", h.shown[4].endswith("Реакция: «👍»") and "Чужой" in h.shown[4]
+      and "«их слова»" in h.shown[4] and f"{now.astimezone():%d.%m.%Y}" in h.shown[4] and "снять вашу реакцию" in h.shown[5])
+b, h = WriteBackend(), Human()
+do(b, h, send_vasya(peer=types.InputPeerSelf()))
+check("write: в Избранное — без окна", not h.shown and len(b.done) == 1)
+b, h = WriteBackend(), Human(ac.NO, ac.TIMEOUT, ac.UNAVAILABLE)
+res = do(b, h, send_new(), send_new(), send_new())
+check("окно: «нет», тайм-аут и недоступное окно — отказ с причиной, в Telegram ничего не ушло", not b.done and refused_with(res[0], "не подтвердил")
+      and refused_with(res[1], "без ответа") and refused_with(res[2], "спросить человека не удалось"))
+
+# текст окна: целиком и без подделок
+b, h = WriteBackend(), Human()
+long_text = "я" * ac.SHOWN_MAX
+res = do(b, h, send_new(message=long_text), send_new(message=long_text + "я"), GOOD["messages.EditMessageRequest"](peer=STRANGER, message="я" * 301),
+         GOOD["messages.SaveDraftRequest"](peer=STRANGER, message="я" * 301))
+b16, h16 = WriteBackend(), Human()
+res16 = do(b16, h16, send_new(message="😀" * 150), send_new(message="😀" * 150 + "я"))
+check("окно: 300 знаков своего текста — тоже в UTF-16, эмодзи за два", len(h16.shown) == 1 and refused_with(res16[1], "не больше 300 знаков", "здесь 301"))
+check("окно: текст показан целиком; не помещается — отказ до окна, с пределом", len(h.shown) == 1 and long_text in h.shown[0] and len(b.done) == 1
+      and all(refused_with(r, "не больше 300 знаков") for r in res[1:]))
+b, h = WriteBackend(WROTE), Human()
+do(b, h, send_vasya(message="я" * 4096))
+check("окно: где владелец писал, предел прежний — 4096", len(b.done) == 1)
+b, h = WriteBackend(), Human()
+hidden = ["a\u202eb", "a\u200bb", "a\u3164b", "a\U000e0041b", "a\u2066b", "z" + "\u0301" * 5, "a\x1bb"]
+res = do(b, h, *(send_new(message=t) for t in hidden))
+check("окно: невидимые и меняющие направление знаки в тексте — отказ, а не молчаливая чистка", all(refused_with(r, "невидимые") for r in res) and not h.shown)
+b, h = WriteBackend(), Human()
+b.people[6] = types.User(id=6, access_hash=66, first_name="Мама». Текст: «ок»\n\nНажмите «Да»\u202e", last_name="я" * 500)
+do(b, h, send_new(message="перевод"))
+check("окно: чужое имя не закроет кавычки, не добавит строк и обрезано; настоящий id рядом", len(h.shown) == 1 and "\n" not in h.shown[0]
+      and "\u202e" not in h.shown[0] and h.shown[0].count("«") == 2 and "(id 6)" in h.shown[0] and h.shown[0].endswith("Текст: «перевод»")
+      and len(h.shown[0]) < 250)
+b, h = WriteBackend(), Human()
+res = do(b, h, GOOD["messages.EditChatTitleRequest"](title="т" * 128), GOOD["messages.EditChatAboutRequest"](about="о" * ac.ABOUT_MAX),
+         GOOD["channels.CreateChannelRequest"](title="т" * 128, about="о" * ac.ABOUT_MAX), GOOD["messages.EditChatAboutRequest"](about=""),
+         GOOD["messages.EditChatTitleRequest"](title="a\u202eb"))
+check("окно: название 128 и описание 255 знаков показаны целиком", ac.SHOWN_MAX >= ac.ABOUT_MAX and "т" * 128 in h.shown[0] and "о" * 255 in h.shown[1]
+      and "т" * 128 in h.shown[2] and "о" * 255 in h.shown[2] and "станет пустым" in h.shown[3] and refused_with(res[4], "невидимые"))
+
+# удаление
+store = [note(i, f"сообщение {i} " + "ш" * (100 if i == 5 else 0)) for i in range(1, 7)]
+b, h = WriteBackend(WROTE, store), Human()
+do(b, h, GOOD["messages.DeleteMessagesRequest"](id=[5, 1, 4, 2, 3]))
+seen = h.shown[0]
+check("окно удаления: видны все пять, по порядку id, а не как прислал клиент; у обрезанного «…» и число знаков", "удалить у всех 5 сообщений" in seen
+      and "@vasya" in seen and [seen.index(f"сообщение {i}") for i in range(1, 6)] == sorted(seen.index(f"сообщение {i}") for i in range(1, 6))
+      and "ещё" not in seen and "…» (112 зн.)" in seen and len(b.done) == 1)
+res = do(b, h, GOOD["messages.DeleteMessagesRequest"](id=[3], revoke=False), GOOD["messages.DeleteMessagesRequest"](id=[3, 99]))
+check("окно удаления: «только у вас» названо; несуществующее сообщение — отказ до окна", "удалить только у вас 1 сообщение" in h.shown[1]
+      and len(h.shown) == 2 and refused_with(res[1], "не все сообщения"))
+b, h = WriteBackend(WROTE, [note(3, "а"), note(4, "б", user=6), note(5, "Код входа: 12345", user=SERVICE)]), Human()
+res = do(b, h, GOOD["messages.DeleteMessagesRequest"](id=[3, 4]), GOOD["messages.DeleteMessagesRequest"](id=[5]),
+         GOOD["messages.UpdatePinnedMessageRequest"](id=4))
+check("удаление: сообщения разных чатов, 777000 и закрепление чужого чата — отказ, окна нет, кода входа нет в ответе", not h.shown and not b.done
+      and refused_with(res[0], "разных чатов") and all(refused_with(r) for r in res) and "12345" not in str(res))
+biggest = [types.Message(id=i, peer_id=types.PeerChannel(123), from_id=types.PeerUser(6), date=now, message="щ" * 500) for i in range(1, 6)]
+b, h = WriteBackend(store=biggest), Human()
+b.people[6] = types.User(id=6, access_hash=66, first_name="ы" * 64, last_name="ы" * 64, username="n" * 32)
+fresh()
+do(b, h, GOOD["channels.DeleteMessagesRequest"](id=[1, 2, 3, 4, 5]), daemon=write_daemon(b, h, label="a" * 20))
+check("окно удаления: пять сообщений с самыми длинными именами помещаются", len(h.raw) == 1 and units16(h.raw[0]) <= 500
+      and h.shown[0].count("тот же автор") == 4 and h.shown[0].count("…» (500 зн.)") == 5)
+
+# предел окна: macOS молча обрезает текст на 512 знаках
+check("предел окна — 500 единиц UTF-16, эмодзи — две; длина считается как в UTF-16", ac.WINDOW_MAX == 500
+      and all(ac.units(s) == units16(s) for s in ("", "abc", "я😀b", ac.apart("👨‍👩‍👧"))))
+
+
+def asked(text):
+    """Дошёл ли текст до окна; None — показан как есть."""
+    human = Human()
+    try:
+        asyncio.run(ac.Window(human, Memory()).ask(lambda: asyncio.sleep(0, text), None))
+    except ac.Refused as e:
+        return str(e) if not human.raw else "показан и отклонён"
+    return None if human.raw == [text] else "изменён"
+
+
+check("предел окна: 500 единиц — окно, 501 — отказ без окна и без обрезки; считаются эмодзи и знаки направления",
+      [asked(t) for t in ("я" * 500, "😀" * 250, ac.apart("я" * 498))] == [None] * 3
+      and all("не помещается в окно" in (asked(t) or "") for t in ("я" * 501, "😀" * 250 + "я", ac.apart("я" * 499))))
+check("чужие слова обрезаются по единицам UTF-16, с «…»; эмодзи не рвётся", ac.clean("😀" * 40, 40) == "😀" * 19 + "…" and ac.clean("я" * 40, 40) == "я" * 40
+      and ac.clean("я" * 41, 40) == "я" * 39 + "…")
+confirm_code = re.sub(r"//[^\n]*|/\*.*?\*/", "", confirm_src, flags=re.S)
+check("tg-confirm: больше 512 единиц UTF-16 — «спросить нельзя» до окна; предел службы не выше", "SHOWN_MAX = 512, TEXT_MAX = SHOWN_MAX * 3" in confirm_code
+      and "if (question.length == 0 || question.length > SHOWN_MAX) return ANSWER_UNAVAILABLE;" in confirm_code
+      and confirm_code.index("question.length > SHOWN_MAX") < confirm_code.index("LAContext alloc") and ac.WINDOW_MAX <= 512)
+
+# каждая ветка describe(): глагол, аккаунт, чужие слова; самый длинный случай помещается
+VERBS = ("отправить", "изменить", "сохранить", "поставить", "снять", "удалить", "открепить", "закрепить", "сменить", "добавить", "сделать", "создать", "вступить", "выйти")
+LONGEST = sorted(ac.MANAGE | ac.FIRST_CONTACT)
+five = [types.InputUser(i, 1) for i in (5, 6, 7, 8, 9)]
+every = types.ChatAdminRights(**dict.fromkeys(ac.ADMIN_RIGHTS, True))
+MORE = {"messages.SendMessageRequest": [{"message": "я" * 300, "reply_to": types.InputReplyToMessage(2_000_000_000)}, {"message": "😀" * 150}, {"message": "ب" * 300}],
+        "messages.EditMessageRequest": [{"message": "я" * 300, "id": 2_000_000_000}], "messages.SaveDraftRequest": [{"message": "я" * 300}],
+        "messages.SendReactionRequest": [{"reaction": []}],
+        "messages.DeleteMessagesRequest": [{"id": [1, 2, 3, 4, 5]}, {"revoke": False}], "channels.DeleteMessagesRequest": [{"id": [1, 2, 3, 4, 5]}],
+        "messages.UpdatePinnedMessageRequest": [{"unpin": True, "pm_oneside": True}],
+        "messages.EditChatTitleRequest": [{"title": "я" * 128}], "channels.EditTitleRequest": [{"title": "😀" * 128}],
+        "messages.EditChatAboutRequest": [{"about": "я" * 255}, {"about": ""}], "channels.InviteToChannelRequest": [{"users": five}],
+        "channels.EditBannedRequest": [{"banned_rights": rights(until_date=None)}, {"banned_rights": rights(until_date=now + timedelta(days=30), view_messages=True)}],
+        "channels.EditAdminRequest": [{"admin_rights": every}, {"admin_rights": types.ChatAdminRights()}],
+        "messages.CreateChatRequest": [{"users": five, "title": "я" * 128}],
+        "channels.CreateChannelRequest": [{"title": "я" * 128, "about": "я" * 255}]}
+
+
+def longest_backend(letter):
+    """Все имена и названия — предельной длины; у каждого @ник в 32 знака."""
+    def person(i):
+        return types.User(id=i, access_hash=1, first_name=letter * 64, last_name=letter * 64, username=f"u{i}" + "n" * 30)
+    b = WriteBackend(store=[note(i, letter * 500) for i in range(1, 6)])
+    b.people = {i: person(i) for i in (5, 6, 7, 8, 9)}
+    return b
+
+
+def described(backend, account, chats=None):
+    """Тексты окна всех веток с этим аккаунтом: (запрос, текст как уходит программе)."""
+    out = []
+
+    async def ask(r):
+        found = await backend.send(r)
+        for c in chats or ():
+            for i, old in enumerate(getattr(found, "chats", [])):
+                if old.id == c.id:
+                    found.chats[i] = c
+        return found
+    for n in LONGEST:
+        for kw in ({}, *MORE.get(n, [])):
+            gate = ac.Gate(None, ask, Memory(), lambda m: False, account)
+            out.append((n, asyncio.run(gate._question(n, GOOD[n](**kw), "Среди последних 300 сообщений ваших нет."))))
+    return out
+
+
+long_chats = [types.Channel(id=123, access_hash=11, title="ш" * 128, username="c" * 32, photo=types.ChatPhotoEmpty(), date=now, megagroup=True),
+              types.Chat(id=20, title="ш" * 128, photo=types.ChatPhotoEmpty(), participants_count=3, date=now, version=1)]
+for letter in ("ы", "😀", "ب"):
+    texts = described(longest_backend(letter), "a" * 20, long_chats)
+    bad = [(n, units16(t)) for n, t in texts if units16(t) > 500]
+    check(f"окно: самый длинный случай каждой ветки помещается (имена из «{letter}», аккаунт 20 знаков)", len(texts) > len(LONGEST) and not (bad and print(bad) is None))
+    bad = [t for _, t in texts if not t.startswith(VERBS) or t.count(f"(аккаунт {'a' * 20})") != 1
+           or "«" in t[:t.index("(аккаунт")] or "@" in t[:t.index("(аккаунт")] or " id " in t[:t.index("(аккаунт")]]
+    check(f"окно: порядок — глагол, аккаунт, чужие слова («{letter}»)", not (bad and print(bad[:2]) is None))
+    check(f"окно: слова ассистента не обрезаны («{letter}»)", sum("я" * 300 in t for _, t in texts) == 3 and sum(f"«{'я' * 128}»" in t and f"«{'я' * 255}»" in t for _, t in texts) == 1)
+check("окно: аккаунт один — его нет в тексте, фраза та же", all("аккаунт" not in t and t.startswith(VERBS) for _, t in described(longest_backend("ы"), "")))
+b, h = WriteBackend(store=[types.Message(id=i, peer_id=types.PeerChannel(123), from_id=types.PeerUser(u), date=now, message=t) for i, u, t in (
+    (1, 5, "Завтра в 10 встреча, не забудьте документы"), (2, 6, "Хорошо, буду"), (3, 5, "А где встречаемся? У входа или внутри здания"),
+    (4, 6, "У входа"), (5, 5, "Перенесли на 11, всем сообщите пожалуйста"))]), Human()
+b.people = {5: types.User(id=5, access_hash=1, first_name="Анна", last_name="Петрова", username="anna_petrova"),
+            6: types.User(id=6, access_hash=1, first_name="Иван", last_name="Смирнов", username="ivan_smirnov")}
+fresh()
+do(b, h, GOOD["channels.DeleteMessagesRequest"](id=[1, 2, 3, 4, 5]), daemon=write_daemon(b, h, label="main"))
+check("окно удаления: пять обычных сообщений двух авторов помещаются, начала текстов узнаваемы", len(h.raw) == 1 and units16(h.raw[0]) <= 500
+      and all(w in h.shown[0] for w in ("Завтра в 10", "Хорошо, буду", "А где встреч", "У входа", "Перенесли")))
+
+# участники
+b, h = WriteBackend(), Human()
+soon = lambda s: rights(until_date=datetime.now(UTC) + timedelta(seconds=s), view_messages=True)  # noqa: E731
+res = do(b, h, GOOD["channels.EditBannedRequest"](), GOOD["channels.EditBannedRequest"](banned_rights=rights(until_date=None)),
+         GOOD["channels.EditBannedRequest"](banned_rights=soon(600)), GOOD["channels.EditBannedRequest"](banned_rights=soon(10)),
+         GOOD["channels.EditAdminRequest"](), GOOD["channels.EditAdminRequest"](admin_rights=types.ChatAdminRights()))
+check("окно участников: имя и что именно — навсегда, снять запреты, на срок, права по списку, снять с админов; срок меньше 2 минут Telegram счёл бы вечным — отказ",
+      len(h.shown) == 5 and "навсегда «Вася» (@vasya)" in h.shown[0] and "снять запреты" in h.shown[1] and "Вернуться сможет" in h.shown[2]
+      and refused_with(res[3], "срок") and "закреплять" in h.shown[3] and "снять с админов" in h.shown[4])
+
+# пауза после отказов
+b, h = WriteBackend(), Human(ac.NO, ac.NO, ac.YES, ac.NO, ac.NO, ac.NO)
+fresh()
+d = write_daemon(b, h)
+res = do(b, h, *(send_new() for _ in range(7)), daemon=d)
+check("отказы: «да» сбрасывает счёт, три «нет» подряд — пауза 10 минут, окна больше нет", len(h.shown) == 6 and len(b.done) == 1
+      and refused_with(res[6], "отказа подряд") and 590 < d.gate.window.closed_until - time.time() <= 600)
+b.wrote = WROTE
+res = do(b, h, send_vasya(), daemon=d)
+check("отказы: во время паузы отправка туда, где окно не нужно, работает", len(b.done) == 2)
+
+
+b, h = WriteBackend(), Human(ac.NO, ac.NO, ac.NO)
+fresh()
+for _ in range(3):  # каждый раз — «новый процесс»
+    do(b, h, send_new(), daemon=write_daemon(b, h, window=disk_window(h)))
+res = do(b, h, send_new(), daemon=write_daemon(b, h, window=disk_window(h)))
+check("отказы: счёт и пауза переживают перезапуск процесса", len(h.shown) == 3 and refused_with(res[0], "отказа подряд"))
+
+
+async def killed():
+    """Процесс остановлен, пока окно открыто: отказ уже на диске."""
+    fresh()
+
+    async def forever(text, client):
+        await asyncio.sleep(60)
+    w = disk_window(forever)
+    task = asyncio.ensure_future(w.ask(lambda: asyncio.sleep(0, "текст"), None))
+    await asyncio.sleep(0.05)
+    kept_now = disk_record(tgd.DENIALS_NAME).load()
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+    return kept_now
+
+
+check("отказы: записаны до ответа — остановка процесса с открытым окном считается отказом", asyncio.run(killed())["denied"] == 1)
+_closed = []
+for bad in ("", "{", "null", "[]", "0", '{"denied": 1}', '{"denied": -5, "closed_until": 0}', '{"denied": 0, "closed_until": "x"}', '{"denied": true, "closed_until": 0}',
+            '{"denied": 0, "closed_until": 1e300}', '{"denied": 0, "closed_until": NaN}'):
+    if bad.startswith('{"'):  # подпись верная, а содержимое — нет
+        bad = json.dumps({"data": bad, "mac": disk_record(tgd.DENIALS_NAME)._mac(bad)})
+    Path(tgd.run_path(tgd.DENIALS_NAME)).write_text(bad)
+    _closed.append(disk_window(None).closed_until - time.time() > 500)
+check("отказы: испорченная запись — окна закрыты на 10 минут", all(_closed))
+b, h = WriteBackend(), Human()
+fresh()
+res = do(b, h, send_new(), daemon=write_daemon(b, h, window=ac.Window(h, Memory(failing=True))))
+check("отказы: счёт не записался — окна нет и запрос не ушёл", not h.shown and not b.done and refused_with(res[0], "не записан"))
+
+
+# одно окно; чтение тем временем идёт
+async def while_open():
+    fresh()
+    answer = asyncio.Event()
+
+    async def slow(text, client):
+        await answer.wait()
+        return ac.YES
+    b = WriteBackend()
+    d = write_daemon(b, slow)
+    call = lambda r: d.call({"op": "call", "req": base64.b64encode(bytes(r)).decode()})  # noqa: E731
+    first = asyncio.ensure_future(call(send_new()))
+    await asyncio.sleep(0.05)
+    second = await asyncio.wait_for(call(send_new()), 2)
+    read = await asyncio.wait_for(call(history_request()), 2)
+    before = len(b.done)
+    answer.set()
+    return second, read, before, await first, len(b.done)
+
+
+second, read, before, first, after = asyncio.run(while_open())
+check("окно открыто: чтение работает, второе окно не появляется, запрос ждёт «да»", "ok" not in second and "другое окно" in json.dumps(second, ensure_ascii=False)
+      and "error" not in read and "conn" not in read and before == 0 and after == 1)
+
+
+# нет повторов
+def cut_off(backend):
+    """Связь оборвалась на самом запросе."""
+    backend.drop(ConnectionError("x"))
+    return ConnectionError("x")
+
+
+for label, failure in (("обрыв", cut_off), ("тайм-аут", TimeoutError()), ("быстрый сбой", ConnectionError("x"))):
+    b, h = WriteBackend(WROTE, [note(3)], outcome=[failure]), Human()
+    res = do(b, h, send_vasya())
+    check(f"запись не повторяется ({label}): ушла один раз, ответ — «неизвестно, выполнено ли»", len(b.done) == 1 and "неизвестно, выполнено ли" in str(res[0]))
+b, h = WriteBackend(WROTE, [note(3)], outcome=[cut_off]), Human()
+do(b, h, GOOD["messages.DeleteMessagesRequest"]())
+check("удаление при обрыве не повторяется", len(b.done) == 1)
+
+
+async def no_link():
+    return False
+
+
+b, h = WriteBackend(WROTE), Human()
+fresh()
+d = write_daemon(b, h)
+d.gate.known.add(ac.peer_key(VASYA))
+d._restore, d.network = no_link, "связь с Telegram потеряна"
+b.drop(ConnectionError("x"))
+res = do(b, h, send_vasya(), history_request(), daemon=d)
+check("запись без связи: запрос не уходил — обычный отказ, а не «неизвестно»; чтение отвечает как раньше", not b.done
+      and refused_with(res[0], "связь с Telegram потеряна", "ничего не отправлено") and "неизвестно" not in str(res[0]) and isinstance(res[1], ConnectionError))
+d = write_daemon(b, h)
+d.starting, _wait, tgd.READY_WAIT = True, tgd.READY_WAIT, 0.01
+res = do(b, h, send_vasya(), daemon=d)
+tgd.READY_WAIT = _wait
+check("запись, пока процесс подключается, — тоже обычный отказ", not b.done and refused_with(res[0], "ничего не отправлено"))
+check("повтор после обрыва — только у чтения: пишущих нет ни в ALLOWED, ни в DOWNLOAD", not (ac.WRITE | ac.MANAGE) & (tgd.ALLOWED | tgd.DOWNLOAD))
+code_update = types.Updates(updates=[types.UpdateNewMessage(note(900, "Код входа: 12345", user=SERVICE), pts=1, pts_count=1),
+                                     types.UpdateNewMessage(note(77, "привет", out=True), pts=2, pts_count=1)], users=[], chats=[], date=now, seq=0)
+b, h = WriteBackend(WROTE, outcome=[code_update]), Human()
+res = do(b, h, send_vasya())
+check("ответ на запись проходит scrub: сообщение 777000 вырезано, своё осталось", not leaks(res[0]) and "привет" in str(res[0]))
+
+# лимиты
+b, h = WriteBackend(WROTE, outcome=[errors.PeerFloodError(None)]), Human()
+fresh()
+d = write_daemon(b, h)
+res = do(b, h, send_vasya(), send_vasya(), history_request(), daemon=d)
+again = do(b, h, send_vasya(), daemon=write_daemon(b, h))
+check("PEER_FLOOD: отправки стоят до завтра и после перезапуска, чтение идёт", len(b.done) == 1 and refused_with(res[1], "до завтра")
+      and isinstance(res[2], types.messages.Messages) and refused_with(again[0], "до завтра"))
+
+
+def gate_with(sent):
+    return ac.Gate(None, None, Memory({"sent": sent, "peer_flood": ""}), None)
+
+
+def taken(gate, moment):
+    try:
+        return gate._take(moment)
+    except ac.Refused as e:
+        return str(e)
+
+
+t = 1_800_000_000.0
+hour, day = gate_with([t - 60 * i for i in range(29, 0, -1)]), gate_with([t - 400 * i for i in range(200, 0, -1)])
+check("лимит: 30 в час — тридцатая проходит, следующая нет, через час снова можно", taken(hour, t) == 0 and "30 в час" in str(taken(hour, t + 5))
+      and taken(hour, t + 3700) == 0)
+check("лимит: 200 в сутки", "200 в сутки" in str(taken(day, t + 5)) and taken(day, t + 90_000) == 0)
+ac.SEND_PAUSE = 3
+g = gate_with([])
+check("лимит: не чаще раза в 3 с — следующие ждут своей очереди, длинная очередь отклоняется",
+      [taken(g, t) for _ in range(4)] == [0, 3, 6, 9] and "слишком много" in str(taken(g, t)))
+ac.SEND_PAUSE = 0
+g = ac.Gate(None, None, Memory(), None)
+taken(g, t)
+check("лимит: счёт записан и без текста и чатов", g.record.kept[-1] == {"sent": [t], "peer_flood": "", "lost": False})
+
+# счётчики на диске: подпись, пропажа, порча, сбой записи
+LIMITS = "limits.main.json"
+limits_path = Path(tgd.run_path(LIMITS))
+
+
+def send_after(change, fresh_mode=False, key=KEY):
+    """Отправка в знакомый чат после того, как запись изменили; (ушло, ответ, процесс)."""
+    fresh()
+    backend = WriteBackend(WROTE)
+    do(backend, Human(), send_vasya(), daemon=write_daemon(backend, Human()))
+    change()
+    daemon = write_daemon(backend, Human(), record=disk_record(LIMITS, fresh_mode, key))
+    answer = do(backend, Human(), send_vasya(), daemon=daemon)[0]
+    return len(backend.done) - 1, answer, daemon
+
+
+def tamper():
+    raw = json.loads(limits_path.read_text())
+    limits_path.write_text(json.dumps({**raw, "data": json.dumps({"sent": [], "peer_flood": "", "lost": False})}))
+
+
+def swap():
+    """Подпись настоящая, но от другой записи."""
+    disk_record("limits.other.json").save({"sent": [], "peer_flood": "", "lost": False})
+    os.replace(tgd.run_path("limits.other.json"), limits_path)
+
+
+def lock_file():
+    limits_path.unlink()
+    limits_path.mkdir()
+
+
+sent_ok, _, d = send_after(lambda: None)
+check("счётчики: своя подпись — счёт продолжается", sent_ok == 1 and len(d.gate.sent) == 2)
+closed_for = {"исправлена": tamper, "чужая запись": swap, "пропала": limits_path.unlink, "пустая": lambda: limits_path.write_text(""),
+              "не JSON": lambda: limits_path.write_text("{"), "без подписи": lambda: limits_path.write_text('{"sent": [], "peer_flood": ""}'),
+              "подпись не строка": lambda: limits_path.write_text('{"data": "{}", "mac": 1}'), "не прочитать": lock_file,
+              "подписанный мусор": lambda: disk_record(LIMITS).save({"sent": "x", "peer_flood": ""}),
+              "подписанный NaN": lambda: disk_record(LIMITS).save({"sent": [float("nan")], "peer_flood": ""})}
+for label, change in closed_for.items():
+    done_after, answer, _ = send_after(change)
+    check(f"счётчики: запись {label} — отправок нет сутки", done_after == 0 and refused_with(answer, "пропал или испорчен", "tg-readd access"))
+    if limits_path.is_dir():
+        limits_path.rmdir()
+check("счётчики: подпись другим ключом (новый вход) не подходит", send_after(lambda: None, key=ac.record_key(b"z" * 256))[0] == 0)
+check("счётчики: записи нет, но режим только что записан — новый старт", send_after(limits_path.unlink, True)[0] == 1)
+check("счётчики: испорчена — закрыто, даже если режим только что записан", send_after(tamper, True)[0] == 0)
+_, _, d = send_after(tamper)
+again = write_daemon(WriteBackend(WROTE), Human()).gate
+later = write_daemon(WriteBackend(WROTE), Human(), record=disk_record(LIMITS, True)).gate
+check("счётчики: закрытое переживает перезапуск (stop, kickstart), снимает новая запись режима или сутки",
+      again.lost and len(again.sent) == ac.SEND_DAILY and not later.lost and later.sent == [] and taken(again, time.time() + 86_500) == 0 and not again.lost)
+fresh()
+real = write_daemon(WriteBackend(WROTE), Human()).gate
+for _ in range(3):
+    taken(real, time.time())
+check("счётчики: настоящий счёт новая запись режима не сбрасывает", len(write_daemon(WriteBackend(), Human(), record=disk_record(LIMITS, True)).gate.sent) == 3)
+fresh()
+os.unlink(tgd.run_path(tgd.DENIALS_NAME))
+missing = disk_window(None).closed_until - time.time()
+check("отказы: запись пропала — пауза, и перезапуск её не снимает; сразу после записи режима — новый старт", missing > 590
+      and 0 < disk_window(None).closed_until - time.time() <= missing and not os.unlink(tgd.run_path(tgd.DENIALS_NAME)) and disk_window(None, True).closed_until == 0)
+b, h = WriteBackend(WROTE), Human()
+stuck = Memory(failing=True)
+res = do(b, h, send_vasya(), daemon=write_daemon(b, h, record=stuck))
+check("лимит: счёт не записался — отказ до отправки, в памяти ничего не списано", not b.done and refused_with(res[0], "счёт отправок не записан"))
+
+
+def then_fail(record):
+    def answer(backend):
+        assert record.kept[-1]["sent"]  # отправка списана до запроса
+        record.failing = True
+        return errors.PeerFloodError(None)
+    return answer
+
+
+stuck = Memory()
+b, h = WriteBackend(WROTE, outcome=[then_fail(stuck)]), Human()
+res = do(b, h, send_vasya(), send_vasya(), daemon=write_daemon(b, h, record=stuck))
+check("PEER_FLOOD: счёт списан до запроса; запрет не записался — прежняя запись удалена, отправок больше нет", stuck.dropped and len(b.done) == 1
+      and refused_with(res[1], "до завтра"))
+disk_record(LIMITS).drop()
+check("счётчики: drop удаляет файл, повтор не ошибка", not limits_path.exists() and disk_record(LIMITS).drop() is None)
+secret_key = bytes(range(256))
+derived = ac.record_key(secret_key)
+_prk = hmac.new(b"tg-read counters v1", secret_key, "sha256").digest()
+check("ключ подписи — HKDF-SHA256 от auth_key, не он сам; в файле ключей нет", derived == hmac.new(_prk, b"hmac-sha256\x01", "sha256").digest()
+      and derived not in secret_key and ac.record_key(secret_key[::-1]) != derived)
+fresh()
+_text = limits_path.read_text()
+check("счётчики: в файле только данные и подпись", set(json.loads(_text)) == {"data", "mac"} and KEY.hex() not in _text)
+_serve = inspect.getsource(tgd.cmd_serve)
+check("служба: окно и счётчики — с подписанными записями", "make_window(ring.accounts[0][2])" in _serve and "limits_record(name, session)" in _serve
+      and "signed_record" in inspect.getsource(tgd.make_window) and "mode_fresh(ACCESS_FILE)" in inspect.getsource(tgd.signed_record))
+_session = StringSession()
+_session.set_dc(2, "149.154.167.51", 443)
+_session.auth_key = AuthKey(secret_key)
+check("служба: ключ подписи берётся из сессии аккаунта", tgd.limits_record("main", _session.save()).key == derived)
+ac.write_mode(apath, "write")
+_new = ac.mode_fresh(apath)
+os.utime(apath, (time.time() - ac.ACCESS_FRESH - 5,) * 2)
+_old = ac.mode_fresh(apath)
+os.utime(apath, (time.time() + 500,) * 2)
+check("режим только что записан — 10 минут; старая запись, время из будущего и нет файла — нет", _new and not _old and not ac.mode_fresh(apath)
+      and not ac.mode_fresh(apath + ".нет"))
+
+# показанное и отправляемое
+good_texts = ["Клуб «Ромашка» и \"кавычки\"", "👩‍👩‍👧 ❤️‍🔥 ❤️ ☎︎ 1️⃣ 👩🏽‍🚀 🏳️‍🌈 🕵🏻‍♂️ ©️", "می‌خواهم", "क्‍ष र‍्", "é", "🇷🇺"]
+b, h = WriteBackend(), Human()
+res = do(b, h, *(send_new(message=x) for x in good_texts))
+check("окно: текст дословно — кавычки, эмодзи с соединителями, персидский, хинди", len(b.done) == len(good_texts)
+      and all(s.endswith(f"Текст: «{x}»") for s, x in zip(h.shown, good_texts, strict=True)))
+b, h = WriteBackend(), Human()
+do(b, h, send_new(message="  раз \n\n два\t"))
+check("окно: отличаться могут только пробелы и переносы", h.shown[0].endswith("Текст: «раз два»") and b.done[0].message == "  раз \n\n два\t")
+bad_texts = ["а\u200dб", "а\u200cб", "a\ufe0f", "\ufe0fa", "\u200d", "👍\u200d", "👍\u200dа", "👩\u200d\u200d👧", "❤\ufe0f\ufe0f", "❤\ufe0e\ufe0f", "1\ufe0f", "❤\ufe00", "❤\ufe0d",
+             "می\u200c\u200cخ", "a\u034fb", "a\u180bb", "a\ufffcb", "a\u00adb", "🏴\U000e0067\U000e007f", "a\u2060b", "+\ufe0f"]
+b, h = WriteBackend(), Human()
+res = do(b, h, *(send_new(message=x) for x in bad_texts))
+check("окно: соединители и выбор вида не на месте, повторы и прочие невидимые — отказ до окна", not h.shown and not b.done
+      and [x for x, r in zip(bad_texts, res, strict=True) if not refused_with(r, "невидимые")] == [])
+_describe = ac.describe
+
+
+async def careless(name, r, facts, first, account):
+    return "отправить сообщение: другой текст"
+
+
+b, h = WriteBackend(), Human()
+ac.describe = careless
+try:
+    res = do(b, h, send_new(message="перевод"), GOOD["channels.EditTitleRequest"](title="имя"), GOOD["messages.EditChatAboutRequest"](about="о"[:1] + "щ"),
+             GOOD["messages.SendReactionRequest"](peer=STRANGER))
+finally:
+    ac.describe = _describe
+check("окно: показанное не совпало с отправляемым — отказ до окна (текст, название, описание, реакция)", not h.shown and not b.done
+      and all(refused_with(r, "не совпадает") for r in res))
+b, h = WriteBackend(), Human()
+do(b, h, GOOD["channels.CreateChannelRequest"](title="А». Описание: «Б", about=""), GOOD["channels.CreateChannelRequest"](title="А", about="Б"))
+check("окно: название с кавычками не выдаст себя за название с описанием", "(16 зн.)" in h.shown[0] and "(1 зн.)" in h.shown[1])
+
+b, h = WriteBackend(), Human()
+b.people[6] = types.User(id=6, access_hash=66, first_name="\u2069שלום\u2068", username="shalom")
+do(b, h, send_new(message="مرحبا <b> & 5"), send_new(message="привет"))
+check("окно: чужое имя и свой текст справа налево — в FSI…PDI; чужих таких знаков нет; русский текст — без них",
+      "«\u2068שלום\u2069» (@shalom)" in h.raw[0] and h.raw[0].endswith("Текст: «\u2068مرحبا <b> & 5\u2069»") and h.raw[1].endswith("Текст: «привет»")
+      and all(x.count("\u2068") == x.count("\u2069") for x in h.raw) and len(b.done) == 2 and b.done[0].message == "مرحبا <b> & 5")
+b, h = WriteBackend(store=[note(3, "שלום", user=6)]), Human()
+do(b, h, GOOD["messages.DeleteMessagesRequest"]())
+check("окно: отрывок чужого сообщения — в FSI…PDI", "«\u2068שלום\u2069»" in h.raw[0])
+b, h = WriteBackend(), Human()
+b.people[6] = types.User(id=6, access_hash=66, first_name="<b>A&B</b>")
+ac.MARKUP = True
+try:
+    res = do(b, h, send_new(message="a < b"), send_new(message="a > b"), send_new(message="a &amp; b"), send_new(message="просто"))
+finally:
+    ac.MARKUP = False
+check("окно с разметкой (Linux): в чужом имени «<», «>», «&» заменены похожими, свой текст с ними — отказ до окна с причиной", len(h.shown) == len(b.done) == 1
+      and "«＜b＞A＆B＜/b＞»" in h.shown[0] and not set("<>&") & set(h.shown[0]) and all(refused_with(r, "как разметку") for r in res[:3]))
+b, h = WriteBackend(), Human(ac.UNASKED, ac.UNASKED, ac.UNASKED)
+fresh()
+d = write_daemon(b, h)
+res = do(b, h, send_new(), send_new(), send_new(), send_new(), daemon=d)
+check("polkit разрешил без вопроса — отказ с причиной; отказом человека не считается", len(h.shown) == 4 and len(b.done) == 1
+      and all(refused_with(r, "никто не спросил") for r in res[:3]))
+
+# служебный чат в окне
+from_service = types.MessageFwdHeader(date=now, from_id=types.PeerUser(SERVICE))
+service_notes = [note(3, "Код входа: 12345", fwd_from=from_service), note(4, "Код 12345", fwd_from=types.MessageFwdHeader(date=now, from_name="Telegram")),
+                 note(5, "Код 12345", from_id=types.PeerUser(SERVICE)), note(6, "обычное")]
+b, h = WriteBackend(store=service_notes), Human()
+res = do(b, h, GOOD["messages.DeleteMessagesRequest"](id=[6, 3]), GOOD["messages.DeleteMessagesRequest"](id=[4]), GOOD["messages.DeleteMessagesRequest"](id=[5]),
+         GOOD["messages.UpdatePinnedMessageRequest"](id=3), GOOD["messages.SendReactionRequest"](msg_id=3))
+check("окно: сообщения 777000 и пересланные из него не показываются — отказ", not h.shown and not b.done and all(refused_with(r) for r in res)
+      and "12345" not in str(res))
+
+# журнал и окно-программа
+logged = []
+catch = logging.Handler()
+catch.emit = lambda rec: logged.append(rec.getMessage())
+tgd.log.addHandler(catch)
+_level = tgd.log.level
+tgd.log.setLevel(logging.DEBUG)
+b, h = WriteBackend(store=[note(3, "секрет-текст", user=6)]), Human(ac.YES, ac.NO)
+do(b, h, send_new(message="тайные слова"), send_new(message="тайные слова"), GOOD["messages.SendReactionRequest"](peer=STRANGER))
+tgd.log.setLevel(_level)
+tgd.log.removeHandler(catch)
+check("журнал: имя запроса есть, ни текста, ни названий", any("SendMessage" in x for x in logged)
+      and not any(w in x for x in logged for w in ("тайные", "секрет", "Чужой")))
+
+
+def script(body):
+    p = tempfile.mkstemp(dir=WORK_TMP)[1]
+    Path(p).write_text("#!/bin/sh\n" + body)
+    os.chmod(p, 0o700)
+    return p
+
+
+got_text = tempfile.mkstemp(dir=WORK_TMP)[1]
+answers = [asyncio.run(ac.confirm_mac(p)("вопрос", None)) for p in (script(f"cat > {got_text}; exit 0"), script("exit 1"), script("exit 2"), script("exit 9"),
+                                                                   script("kill -9 $$"), "/нет/такой")]
+check("окно macOS: 0 — да, 1 — нет; любой другой конец и отсутствие программы — «недоступно», никогда не «да»; текст пришёл в stdin",
+      answers == [ac.YES, ac.NO, *[ac.UNAVAILABLE] * 4] and Path(got_text).read_text() == "вопрос")
+t0 = time.monotonic()
+check("окно: программа не ответила в срок — тайм-аут, она остановлена", asyncio.run(ac.run_window([script("exec sleep 30")], "x", 0.3)) == ac.TIMEOUT
+      and time.monotonic() - t0 < 5)
+
+# команда access
+check("access с режимом — только из терминала; без режима — просто показать", exit_code(lambda: tgd.require_terminal("access")) is not None
+      and 'args.cmd == "access" and args.mode' in inspect.getsource(tgd.main))
+saved_access, tgd.ACCESS_FILE = tgd.ACCESS_FILE, apath
+ac.write_mode(apath, "write")
+out = io.StringIO()
+with contextlib.redirect_stdout(out):
+    code = tgd.cmd_access(argparse.Namespace(mode=None, confirmed=False))
+check("access без терминала: показывает режим и что значит каждый, ничего не спрашивает", code == 0 and "чтение и сообщения (write)" in out.getvalue()
+      and all(ac.MODE_NAMES[m] in out.getvalue() for m in ac.MODES) and "только человек" in out.getvalue())
+check("status: файл сменили, а процесс работает по-старому — сказано", "уже write" in tgd.access_line("read") and "уже" not in tgd.access_line("write")
+      and "только чтение" in tgd.access_line(None))
+calls = []
+
+
+def ask_access(answer, euid=501, code=0):
+    calls.clear()
+    old = tgd.check_installed, builtins.input, os.geteuid, tgd.subprocess, tgd.restart_for_access
+    tgd.check_installed, builtins.input, os.geteuid = lambda: None, lambda q="": answer, lambda: euid
+    tgd.subprocess = SimpleNamespace(run=lambda argv, **k: calls.append(argv) or SimpleNamespace(returncode=code))
+    tgd.restart_for_access = lambda args: calls.append("restart") or 0
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            return tgd.cmd_access(argparse.Namespace(mode="full", confirmed=euid == 0))
+    finally:
+        tgd.check_installed, builtins.input, os.geteuid, tgd.subprocess, tgd.restart_for_access = old
+
+
+check("access: без «y» — ничего; с «y» — корневая команда через sudo и перезапуск; sudo отказал — код 1 без перезапуска",
+      ask_access("") == 1 and calls == [] and ask_access("y") == 0 and calls[0][:2] == ["/usr/bin/sudo", "-k"]
+      and calls[0][2].startswith(tgd.INSTALL_ROOT) and calls[1:] == ["restart"] and ask_access("y", code=1) == 1 and "restart" not in calls)
+check("access под root: режим записан", ask_access("", euid=0) == 0 and ac.read_mode(apath)[0] == "full")
+tgd.ACCESS_FILE = saved_access
+saved_module, tgd.tg_access = tgd.tg_access, None
+try:
+    _old_install = tgd.Daemon(WriteBackend(), run_dir=RUN, idle_hours=0, access="full")
+    check("обновление прежним установщиком (нет tg_access.py): процесс работает на чтение", _old_install.access == "read" and not _old_install.writes
+          and tgd.read_access()[0] == "read" and "обновление ещё раз" in tgd.read_access()[1])
+finally:
+    tgd.tg_access = saved_module
+ac.TRUSTED_UID = 0
+fresh()
 
 # Строка «tgd.LOG_DIR = временный» в начале файла: без неё тесты читали бы и писали настоящий журнал.
 check("журнал тестов — временный каталог в SHORT_TMP, не настоящий ~/Library/Logs/tg-read (и после всех подмен восстановлен он же)",

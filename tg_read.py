@@ -3,7 +3,7 @@
 # requires-python = ">=3.11"
 # dependencies = ["telethon==1.46.0"]
 # ///
-"""Чтение своих чатов Telegram для анализа в Claude Code. Только чтение.
+"""Чтение своих чатов Telegram для анализа в Claude Code. По умолчанию — только чтение.
 
   tg_read.py status                         под каким аккаунтом вошли, есть ли Premium
   tg_read.py folders                        папки Telegram
@@ -26,12 +26,36 @@
   tg_read.py profile КТО [--photos [--video] [--photos-max 20]] [--common]   профиль человека (или группы, канала):
                                             КТО — @ник, t.me/ник, +номер (не чаще раза в 10 с, до 20 в сутки), id, название
   tg_read.py profile ЧАТ --msg ID           профиль автора сообщения #ID в этом чате (человек из группы без @ника)
+  tg_read.py profile ЧАТ --banned           исключённые и ограниченные участники (видят только админы)
+  tg_read.py profile ЧАТ --invite-link      …и адрес ссылки-приглашения (без флага — только что она есть и её условия)
+  tg_read.py drafts | scheduled ЧАТ       черновики по чатам; ваши отложенные сообщения в чате
+  tg_read.py contacts [-q ТЕКСТ] | blocked | calls [--missed]   контакты (без номеров), заблокированные, журнал звонков
+  tg_read.py admin-log ЧАТ [--type ВИД…]    недавние действия в чате, где вы админ
+  tg_read.py stats ЧАТ [--msg ID]           статистика канала, супергруппы или поста
+  tg_read.py privacy                        ваши настройки приватности словами
+  tg_read.py folder-link t.me/addlist/…     что за папка по ссылке — без добавления
+  tg_read.py quick-replies [НАЗВАНИЕ]       быстрые ответы Telegram Business
+  tg_read.py stickers [НАБОР [--look]]      установленные наборы стикеров, состав набора
+  tg_read.py stories КТО [--look]           активные истории — без отметки о просмотре
   tg_read.py watch ЧАТ [ЧАТ…] [--from КТО] (--until ЧЧ:ММ|"ГГГГ-ММ-ДД ЧЧ:ММ" | --for 7h) [--every 60] [-o ФАЙЛ]
                                             следить (до 10 чатов, до 72 ч): новое, правки, удаления — в файл; -o - нельзя
   tg_read.py split|verify|forms ВЫГРУЗКА …  офлайн, по готовой выгрузке: части для чтения, проверка цитат, шаблон поиска
   tg_read.py resolve (--folder ПАПКА | --chat ЧАТ [--topic ТЕМА]) [--since ДАТА --until ДАТА]
                                             для своих скриптов: JSON без переписки; --topic — одна тема форума
+  tg_read.py access                         режим: read, write или full (меняет только человек: tg-readd access)
   (вход, выход и управление процессом tg-read — /usr/local/opt/tg-readd/bin/tg-readd: login, logout, lock-key, status, stop, kickstart)
+
+Режим write (ЧАТ — только id, @ник, ссылка или название целиком; ТЕКСТ — stdin или --text, без разметки):
+  tg_read.py send ЧАТ [--reply ID]          отправить; печатает #id нового сообщения
+  tg_read.py edit ЧАТ ID                    исправить своё сообщение
+  tg_read.py react ЧАТ ID ЭМОДЗИ | --remove     реакция
+  tg_read.py mark-read ЧАТ [--up-to ID]     отметить прочитанным
+  tg_read.py draft ЧАТ                      сохранить черновик
+Режим full (каждое действие подтверждает человек в окне системы):
+  tg_read.py delete ЧАТ ID [ID…] [--for-me]     удалить сообщения (до 5)
+  tg_read.py pin|unpin ЧАТ ID               закрепить, открепить
+  tg_read.py group title|about ЧАТ ТЕКСТ · add|remove|ban|unban|demote ЧАТ КТО|--msg ID · promote ЧАТ КТО --rights ПРАВО…
+  tg_read.py group create НАЗВАНИЕ [--channel] [--about ТЕКСТ] [--with КТО] · join @НИК · leave ЧАТ
 
 ЧАТ и КТО — @username, ссылка t.me, числовой id из `chats` или часть названия. «me» — Избранное.
 Выгрузки пишутся в Markdown (по умолчанию $TMPDIR/tg-read, права 600, `-o ФАЙЛ` или `-o -`),
@@ -42,13 +66,17 @@
              файлов и --files-mb МБ за запуск; в $TMPDIR/tg-read/files/… (удаляется через 3 дня)
              или в --files-dir (оно само включает --files, если нет --audio), путь — у сообщения в выгрузке
   --audio    скачать голосовые и аудиофайлы (без --files — только их); лимиты и папка — как у --files
+  --voice-auto  есть Premium — то же, что --voice, и ничего не скачивается; нет — то же, что --voice-files.
+             Узнать про Premium не удалось — ни того, ни другого, в шапке пометка
+  --voice-files  скачать голосовые и кружки (одно — только их); потом tg_voice.py ВЫГРУЗКА расшифрует их на
+             этом компьютере — без Premium, записи никуда не отправляются
   --takeout  режим экспорта Telegram для больших выгрузок (только с --all или --since): без пауз
              между страницами; в первый раз Telegram просит подтвердить экспорт в приложении
 
 Ключа сессии у этого скрипта нет: он строит запросы и разбирает ответы, а в Telegram их отправляет процесс
 tg-read (tg-readd, ключ в Связке; без окна его читает только хранитель tg-keyguard), который сам проверяет «только чтение».
-Запросы проходят белый список (ALLOWED ниже) и здесь, и в процессе: всё, что меняет данные,
-отклоняется до отправки — отправить, удалить, отметить прочитанным скрипт не может.
+Запросы проходят белый список (ALLOWED ниже) и здесь, и в процессе: в режиме read всё, что меняет данные,
+отклоняется до отправки. В режимах write и full процесс пропускает ещё WRITE и MANAGE — каждый запрос только от своей команды.
 Расшифровка, экспорт и скачивание файлов разрешаются только флагами --voice/--takeout/--files/--audio
 (и командой download). Загружать файлы в Telegram скрипт не может.
 
@@ -222,15 +250,15 @@ PHONE_MISS_TTL = 24 * 3600  # «по номеру никто» помним су
 PHOTOS_DEFAULT, PHOTOS_MAX = 20, 100  # profile --photos: фото по умолчанию и не больше никогда
 # profile --stories: закреплённые истории профиля — та сетка, которую видно на его странице. Только список и превью
 # (кадр не больше STORY_SIDE): истории не открываются, просмотр не отмечается — это делают stories.readStories и
-# stories.incrementStoryViews, их и остальных stories.* (getPeerStories, sendReaction, activateStealthMode…) нет и не будет.
+# stories.incrementStoryViews, их и остальных stories.* (sendReaction, activateStealthMode…) нет и не будет.
 STORIES = {"stories.GetPinnedStoriesRequest", "stories.GetStoriesByIDRequest"}
 STORIES_DEFAULT, STORIES_MAX, STORY_SIDE = 20, 100, 1280
 # profile --gifts: подарки, выставленные в профиле (как вкладка «Подарки»). Только список: принять, продать, передать,
 # скрыть — другие методы payments.*, их нет.
 GIFTS = {"payments.GetSavedStarGiftsRequest"}
 GIFTS_DEFAULT, GIFTS_MAX = 50, 200
-# profile ЧАТ --members/--admins: список участников группы или канала — окно «Участники»; никого не добавляет и не
-# удаляет. Журнал действий админов (channels.getAdminLog) — нет.
+# profile ЧАТ --members/--admins/--banned: список участников группы или канала — окно «Участники»; никого не добавляет и не
+# удаляет.
 MEMBERS = {"channels.GetParticipantsRequest"}
 MEMBERS_DEFAULT, MEMBERS_MAX, MEMBERS_PAGE = 200, 5000, 200
 # profile t.me/+ХЕШ: превью ссылки-приглашения — название и число участников, как до нажатия «Вступить». Вступление
@@ -264,6 +292,75 @@ SAVED_DIALOGS_MAX = 1000
 MENTIONS = {"messages.GetUnreadMentionsRequest", "messages.GetUnreadReactionsRequest"}
 MENTIONS_DAYS = 30  # mentions ЧАТ без периода
 MENTIONS_PAUSE = 0.5  # между чатами
+# Чтение, добавленное 28.12.2026: каждый набор открыт только своей команде; почему безвреден — там же, где те же наборы процесса
+# (tg_readd.py), со ссылкой на core.telegram.org/method/…
+# scheduled: свои отложенные сообщения — список; отправить, перенести, удалить их tg-read не может
+SCHEDULED = {"messages.GetScheduledHistoryRequest"}
+# contacts, blocked: списки контактов и заблокированных; менять их tg-read не может
+CONTACTS = {"contacts.GetContactsRequest"}
+BLOCKED = {"contacts.GetBlockedRequest"}
+# admin-log: «Недавние действия» чата, где вы админ; просмотр журнала в журнал не попадает
+ADMIN_LOG = {"channels.GetAdminLogRequest"}
+# stats: числа и графики страницы «Статистика» и открытые репосты поста — на DC из channelFull.stats_dc
+STATS = {"stats.GetBroadcastStatsRequest", "stats.GetMegagroupStatsRequest", "stats.GetMessageStatsRequest",
+         "stats.GetMessagePublicForwardsRequest", "stats.LoadAsyncGraphRequest"}
+# privacy: текущие настройки приватности; setPrivacy — никогда
+PRIVACY = {"account.GetPrivacyRequest"}
+# folder-link: превью папки по ссылке t.me/addlist/… до «Добавить»; вступление (joinChatlistInvite) — никогда
+CHATLIST = {"chatlists.CheckChatlistInviteRequest"}
+# quick-replies: свои быстрые ответы Telegram Business; отправка и правка — никогда
+QUICK = {"messages.GetQuickRepliesRequest", "messages.GetQuickReplyMessagesRequest"}
+# stickers: установленные наборы; состав набора — STICKERS, установка — никогда
+MY_STICKERS = {"messages.GetAllStickersRequest"}
+# stories: активные истории. Просмотр не отмечается: счётчик и список зрителей меняет incrementStoryViews, «прочитано» —
+# readStories (core.telegram.org/api/stories); их нет и не будет
+PEER_STORIES = {"stories.GetPeerStoriesRequest"}
+# profile группы или канала: от чьего имени можно писать; выбор (saveDefaultSendAs) — никогда
+SEND_AS = {"channels.GetSendAsRequest"}
+OLD_DAEMON = "процесс tg-read прежней версии этого не умеет — нужно его обновление (tg-readd-update --latest)"
+NEW_READS = {"drafts", "scheduled", "contacts", "blocked", "calls", "admin-log", "stats", "privacy", "folder-link", "quick-replies",
+             "stickers", "stories"}
+LOG_PAUSE = 0.5  # между запросами команд privacy, stats, quick-replies: по запросу на настройку, график, ответ
+QUICK_MAX = 50  # quick-replies: быстрых ответов Telegram больше не заводит (20–100 по конфигурации)
+SERIES_MAX = 31  # stats: точек ряда в выгрузке; длиннее — каждая N-я
+# Запись. Процесс пропускает эти запросы только в режимах write (WRITE) и full (ещё и MANAGE), которые включает человек командой
+# tg-readd access; он же проверяет поля, считает отправки и спрашивает человека (tg_access.py — там же полные объяснения). Здесь
+# каждый запрос открыт только своей команде.
+WRITE = {"messages.SendMessageRequest", "messages.EditMessageRequest", "messages.SendReactionRequest", "messages.ReadHistoryRequest",
+         "channels.ReadHistoryRequest", "messages.SaveDraftRequest"}
+MANAGE = {"messages.DeleteMessagesRequest", "channels.DeleteMessagesRequest", "messages.UpdatePinnedMessageRequest",
+          "messages.EditChatTitleRequest", "channels.EditTitleRequest", "messages.EditChatAboutRequest", "messages.AddChatUserRequest",
+          "channels.InviteToChannelRequest", "messages.DeleteChatUserRequest", "channels.EditBannedRequest", "channels.EditAdminRequest",
+          "messages.CreateChatRequest", "channels.CreateChannelRequest", "channels.JoinChannelRequest", "channels.LeaveChannelRequest"}
+WRITE_COMMANDS = {
+    "send": {"messages.SendMessageRequest"},
+    "edit": {"messages.EditMessageRequest"},
+    "react": {"messages.SendReactionRequest"},
+    "mark-read": {"messages.ReadHistoryRequest", "channels.ReadHistoryRequest"},
+    "draft": {"messages.SaveDraftRequest"},
+    "delete": {"messages.DeleteMessagesRequest", "channels.DeleteMessagesRequest"},
+    "pin": {"messages.UpdatePinnedMessageRequest"},
+    "unpin": {"messages.UpdatePinnedMessageRequest"},
+    "group title": {"messages.EditChatTitleRequest", "channels.EditTitleRequest"},
+    "group about": {"messages.EditChatAboutRequest"},
+    "group add": {"messages.AddChatUserRequest", "channels.InviteToChannelRequest"},
+    "group remove": {"messages.DeleteChatUserRequest", "channels.EditBannedRequest"},
+    "group ban": {"channels.EditBannedRequest"},
+    "group unban": {"channels.EditBannedRequest"},
+    "group promote": {"channels.EditAdminRequest"},
+    "group demote": {"channels.EditAdminRequest"},
+    "group create": {"messages.CreateChatRequest", "channels.CreateChannelRequest"},
+    "group join": {"channels.JoinChannelRequest"},
+    "group leave": {"messages.DeleteChatUserRequest", "channels.LeaveChannelRequest"},
+}
+ACCESS_MODES = ("read", "write", "full")
+ACCESS_NAMES = {"read": "только чтение", "write": "чтение и сообщения", "full": "полный доступ"}
+DELETE_MAX, PEOPLE_MAX = 5, 5  # за раз: человек подтверждает в окне и должен видеть всё (те же числа — в tg_access.py)
+REMOVE_SECONDS = 600  # group remove в супергруппе: запрет на этот срок; дальше человек может вернуться по приглашению
+ADMIN_RIGHTS = {"info": "change_info", "post": "post_messages", "edit": "edit_messages", "delete": "delete_messages", "ban": "ban_users",
+                "invite": "invite_users", "pin": "pin_messages", "calls": "manage_call", "topics": "manage_topics"}
+UNKNOWN_WRITE = ("Неизвестно, выполнено ли действие: {}. Не повторяйте команду — проверьте в Telegram (или командой history), "
+                 "иначе сообщение может уйти дважды.")
 
 # Пауза от Telegram касается одного метода: запоминаем её по области, а не на все команды
 FLOOD_SCOPES = {
@@ -294,6 +391,18 @@ FLOOD_SCOPES = {
     "messages.GetStickerSetRequest": "stickers",
     "messages.GetUnreadMentionsRequest": "mentions",
     "messages.GetUnreadReactionsRequest": "mentions",
+    "messages.GetScheduledHistoryRequest": "scheduled",
+    "contacts.GetContactsRequest": "contacts",
+    "contacts.GetBlockedRequest": "contacts",
+    "channels.GetAdminLogRequest": "admin_log",
+    **dict.fromkeys(STATS, "stats"),
+    "account.GetPrivacyRequest": "privacy",
+    "chatlists.CheckChatlistInviteRequest": "profile",
+    **dict.fromkeys(QUICK, "quick"),
+    "messages.GetAllStickersRequest": "stickers",
+    "stories.GetPeerStoriesRequest": "stories",
+    "channels.GetSendAsRequest": "profile",
+    **dict.fromkeys(WRITE | MANAGE, "write"),
 }
 FLOOD_LABELS = {"all": "запросы к Telegram", "resolve": "поиск по @username", "transcribe": "расшифровка голосовых",
                 "download": "скачивание файлов", "rich": "дополнение длинных постов", "search": "поиск сообщений",
@@ -301,7 +410,9 @@ FLOOD_LABELS = {"all": "запросы к Telegram", "resolve": "поиск по
                 "profile": "фото, подарки, общие чаты и приглашения профилей", "phone": "поиск по номеру телефона",
                 "stories": "истории профилей", "members": "списки участников", "who": "реакции, голоса и прочтения",
                 "factcheck": "проверки фактов", "emoji": "эмодзи реакций", "stickers": "названия наборов стикеров",
-                "mentions": "упоминания и новые реакции",
+                "mentions": "упоминания и новые реакции", "scheduled": "отложенные сообщения",
+                "contacts": "контакты и заблокированных", "admin_log": "журнал действий админов", "stats": "статистику",
+                "privacy": "настройки приватности", "quick": "быстрые ответы", "write": "отправка и управление чатами",
                 "posts_text": "поиск по тексту постов"}  # posts_text — из cmd_posts: исчерпанный лимит, не FLOOD_SCOPES
 
 
@@ -465,7 +576,10 @@ class DaemonLink:
     async def call(self, request, dc=None):
         reply = await self.ask({"op": "call", "dc": dc, "req": base64.b64encode(bytes(request)).decode()})
         if "ok" in reply:
-            return request.read_result(BinaryReader(base64.b64decode(reply["ok"])))
+            result = request.read_result(BinaryReader(base64.b64decode(reply["ok"])))
+            if reply.get("partial") is True:  # журнал админов: страница короче, чем просили (admin_log)
+                result._partial = True
+            return result
         if "rpc" in reply:  # тот же класс ошибки, что поднял бы Telethon: FLOOD_WAIT, FLOOD_PREMIUM_WAIT и т. д.
             rpc = reply["rpc"]
             raise errors.rpc_message_to_error(TLRpcError(rpc["code"], rpc["message"]), request)
@@ -508,12 +622,37 @@ def quiet(task):
     return task
 
 
+DC_REFUSED = "сервер Telegram, где лежит файл, сейчас недоступен"
+DC_REFUSED_FOR = 600  # сколько не обращаться к DC, который не принял вход, с
+
+
+class DcRefused(RPCError):
+    """Чужой DC не принял перенесённый туда вход. Главный вход при этом жив: входить заново и останавливаться не нужно."""
+
+
 class RemoteClient(ReadOnlyClient):
     """Клиент без сети и без ключа: Telethon строит запросы и разбирает ответы, отправляет их процесс tg-read."""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._link = None
+        self._refused = {}  # DC -> до какого времени (monotonic) туда не обращаться
+
+    async def _call(self, sender, request, ordered=False, flood_sleep_threshold=None):
+        """Все запросы к чужим DC (скачивание, статистика) идут отсюда. «Вход не принят» оттуда, в том числе USER_DEACTIVATED, —
+        ещё не потеря сессии: её проверяем на главном DC. Потеряна и она — наружу идёт её ошибка (код 7), нет — DcRefused.
+        FROZEN_* не проверяем: у замороженного аккаунта GetState отвечает, и настоящая заморозка осталась бы незамеченной."""
+        dc = getattr(sender, "dc", None)
+        if dc is not None and self._refused.get(dc, 0) > time.monotonic():
+            raise DcRefused(request, DC_REFUSED)
+        try:
+            return await super()._call(sender, request, ordered, flood_sleep_threshold)
+        except (errors.UnauthorizedError, errors.AuthKeyDuplicatedError):
+            if dc is None:
+                raise
+        await self(functions.updates.GetStateRequest())
+        self._refused[dc] = time.monotonic() + DC_REFUSED_FOR
+        raise DcRefused(request, DC_REFUSED)
 
     async def connect(self):
         global _ACTIVE
@@ -752,7 +891,7 @@ def make_client(extra_allowed=(), once=False):
     return RemoteClient(
         StringSession(), 1, "-", extra_allowed=extra_allowed,  # api_id и api_hash клиенту не нужны и не известны
         device_model="tg-read (только чтение)", system_version="macOS",
-        app_version="1.0", lang_code="ru", system_lang_code="ru", receive_updates=False,
+        app_version="1.1.0", lang_code="ru", system_lang_code="ru", receive_updates=False,
         flood_sleep_threshold=0 if once else FLOOD_SLEEP, request_retries=0 if once else 5,
         raise_last_call_error=True,  # после исчерпанных повторов — ошибка Telegram (код в main), а не ValueError
     )
@@ -780,9 +919,10 @@ async def session(extra_allowed=(), once=False, check=False):
 
 
 def saves_files(args):
-    """Скачиваются сами вложения. --files-dir без --audio и --look — то же, что --files."""
-    look = getattr(args, "look", False)
-    return bool(getattr(args, "files", False) or getattr(args, "audio", False) or (getattr(args, "files_dir", None) and not look))
+    """Скачиваются сами вложения. --files-dir без --audio, --look и --voice-auto — то же, что --files."""
+    other = getattr(args, "look", False) or getattr(args, "voice_auto", False)
+    return bool(getattr(args, "files", False) or getattr(args, "audio", False) or getattr(args, "voice_files", False)
+                or (getattr(args, "files_dir", None) and not other))
 
 
 def wants_files(args):
@@ -792,9 +932,11 @@ def wants_files(args):
 
 def extras(args):
     """Дополнительные запросы — только когда их явно попросили флагами. FACTCHECK и EMOJI — всегда: проверку фактов под
-    постом (need_check) и свои эмодзи реакций приложение подгружает само, а без них выгрузка была бы неполной."""
-    return FACTCHECK | EMOJI | (TRANSCRIBE if getattr(args, "voice", False) else set()) | (
-        TAKEOUT if getattr(args, "takeout", False) else set()) | (DOWNLOAD if wants_files(args) else set()) | (
+    постом (need_check) и свои эмодзи реакций приложение подгружает само, а без них выгрузка была бы неполной.
+    --voice-auto — и расшифровка, и скачивание: есть ли Premium, до подключения не видно."""
+    auto = getattr(args, "voice_auto", False)
+    return FACTCHECK | EMOJI | (TRANSCRIBE if auto or getattr(args, "voice", False) else set()) | (
+        TAKEOUT if getattr(args, "takeout", False) else set()) | (DOWNLOAD if auto or wants_files(args) else set()) | (
         STICKERS if getattr(args, "look", False) else set())
 
 
@@ -843,7 +985,7 @@ _FAKE_MARK = re.compile(
     # Текст обрывается на начале пометки: её конец мог бы прийти в следующем куске — ячейке таблицы, варианте опроса
     r"|[^\w\[\]]{0,40}(?:не|пост|больше)?[^\w\[\]]{0,40}\Z)")
 _FAKE_LINE = re.compile(
-    r"\s*(?:(?:новые\s+)?реакции|комментариев|просмотров|превью\s+ссылки|кнопки|проверка\s+фактов(?:\s*\([^)]*\))?)\s*:")
+    r"\s*(?:(?:новые\s+)?реакции|(?:прежний|новый)\s+текст|подпись\s+к\s+истории|комментариев|просмотров|превью\s+ссылки|кнопки|проверка\s+фактов(?:\s*\([^)]*\))?)\s*:")
 _OPENING, _COLONS = "[［【〔⟦〚❲⁅﹝", ":：﹕︓꞉∶ː։˸"
 _LOOKALIKE = str.maketrans({
     **dict.fromkeys(_OPENING, "["), **dict.fromkeys(_COLONS, ":"),
@@ -1084,6 +1226,11 @@ def text_with_links(m):
         return text
 
 
+def linked(text, entities):
+    """text_with_links для текста без сообщения: черновик, подпись к истории."""
+    return text_with_links(SimpleNamespace(message=text, entities=entities))
+
+
 _RICH_QUOTES = {"PageBlockBlockquote", "PageBlockPullquote", "PageBlockBlockquoteBlocks"}
 _RICH_DOC_IDS = ("video_id", "audio_id", "document_id")
 
@@ -1092,8 +1239,8 @@ _RICH_FIXED = {  # блоки, у которых нечего разбирать
     "PageBlockDivider": lambda b: ["———"],
     "PageBlockMath": lambda b: [no_marks(b.source)],
     "PageBlockUnsupported": lambda b: ["[блок не поддерживается]"],
-    "PageBlockButtonRow": lambda b: [f"[кнопки: {' · '.join(x)}]" if (
-        x := [n for n in (button_note(rich_text(i.text), i.type) for i in b.buttons) if n]) else ""],
+    "PageBlockButtonRow": lambda b: [f"[кнопки: {' · '.join(button_note(rich_text(i.text), i.type) for i in b.buttons)}]"
+                                     if b.buttons else ""],
     "PageBlockChannel": lambda b: [f"[канал «{display(b.channel)}»]"],
 }
 
@@ -1288,8 +1435,8 @@ BUTTONS_MAX = 30
 
 
 def button_note(label, kind):
-    """«текст (ссылка)» — кнопка, которая ведёт на сайт, в чат или профиль либо копирует текст; прочие — "" (их tg-read не
-    нажимает, и вести им некуда)."""
+    """«текст (ссылка)» — кнопка, которая ведёт на сайт, в чат или профиль либо копирует текст; прочие — «текст (кнопка)»:
+    их видно, но tg-read их не нажимает."""
     label = one_line(label, 100) or "без текста"
     if getattr(kind, "url", None):
         return f"{label} ({one_line(kind.url, 1000)})"
@@ -1297,13 +1444,13 @@ def button_note(label, kind):
         return f"{label} (копирует: {one_line(kind.copy_text, 300)})"
     if isinstance(kind, types.InlineButtonTypeUserProfile):
         return f"{label} (id {kind.user_id})"
-    return ""
+    return f"{label} (кнопка)"
 
 
 def buttons_note(m):
-    """Кнопки со ссылками под сообщением — строкой продолжения: «кнопки: Купить (https://…) · Канал (https://t.me/…)»."""
-    found = [x for row in getattr(getattr(m, "reply_markup", None), "rows", None) or [] for b in row.buttons
-             if (x := button_note(getattr(b, "text", ""), getattr(b, "type", None)))]
+    """Кнопки под сообщением и клавиатура бота — строкой продолжения: «кнопки: Купить (https://…) · Меню (кнопка)»."""
+    found = [button_note(getattr(b, "text", ""), getattr(b, "type", None))
+             for row in getattr(getattr(m, "reply_markup", None), "rows", None) or [] for b in row.buttons]
     more = f" · и ещё {len(found) - BUTTONS_MAX}" if len(found) > BUTTONS_MAX else ""
     return f"\n    кнопки: {' · '.join(found[:BUTTONS_MAX])}{more}" if found else ""
 
@@ -1512,6 +1659,12 @@ def out_root():
 def sweep_old():
     """Переписку и файлы из чатов не храним дольше нужного: в OUT_ROOT старше KEEP_DAYS — удаляем (каждый запуск)."""
     stale = time.time() - KEEP_DAYS * 24 * 3600
+    voice = os.path.join(CACHE_DIR, "voice")  # расшифровки tg_voice.py: сам он запускается редко, а срок у них тот же
+    with contextlib.suppress(OSError):
+        for old in os.scandir(voice) if own_dir(voice) else ():
+            if old.is_file(follow_symlinks=False) and old.stat(follow_symlinks=False).st_mtime < stale:
+                with contextlib.suppress(OSError):
+                    os.remove(old.path)
     if not own_dir(OUT_ROOT):
         return  # нет папки — нечего убирать; чужая или ссылка — не наше, ничего там не удаляем
     with contextlib.suppress(OSError):
@@ -1533,6 +1686,8 @@ _ASSISTANT = re.compile(
     r"|system prompt|системн\w+ промпт|you are now|ты теперь")
 _LONG_URL = re.compile(r"https?://\S{150,}")
 _BLOB = re.compile(r"[A-Za-z0-9+/=_-]{80,}")
+# Папка файла — наша, а не слова автора: ни base64, ни «claude» в ней не сигнал. Имя файла выбирал отправитель — его считаем
+_SAVED = re.compile(r"(\[сохранено \([^()]*\): )[^\[\]]*/(?=[^\[\]]*\])")
 _MESSAGE_START = re.compile(r"^#\d+ ", re.M)
 
 
@@ -1545,6 +1700,7 @@ def signals(lines):
     to_assistant = urls = blobs = cut = 0
     hit = False  # текущий кусок уже посчитан
     for line in lines:
+        line = _SAVED.sub(r"\1", line)
         for k, part in enumerate(_MESSAGE_START.split(line)):
             hit = hit and k == 0  # k > 0 — началось новое сообщение
             if not hit and _ASSISTANT.search(part):
@@ -1778,8 +1934,9 @@ def match(recs, q):
 _TME = re.compile(r"^(?:https?://)?t\.me/(?:c/(\d+)|(\+|joinchat/)|([A-Za-z0-9_]{4,}))", re.IGNORECASE)
 
 
-async def resolve_chat(client, query):
-    rec = await _find_chat(client, query.strip())
+async def resolve_chat(client, query, strict=False):
+    """Чат по указанию человека. strict — для записи: часть названия не годится, иначе сообщение ушло бы в похожий чат."""
+    rec = await _find_chat(client, query.strip(), strict)
     if rec["peer_id"] == TELEGRAM_SERVICE_CHAT:
         # Там коды входа: прочитав их, можно завершить чужой вход в аккаунт
         raise SystemExit("Служебный чат Telegram (коды входа) tg-read не читает.")
@@ -1787,7 +1944,7 @@ async def resolve_chat(client, query):
     return rec
 
 
-async def _find_chat(client, q):
+async def _find_chat(client, q, strict=False):
     if q.casefold() in ("me", "избранное", "saved"):
         return peer_record(await client.get_me())
     link = _TME.match(q)
@@ -1810,6 +1967,9 @@ async def _find_chat(client, q):
         # совпадением, когда наверху нашлось лишь похожее) — полный список, как было до дочитывания
         recs, _ = await dialogs(client, full=True)
         found, exact = match(recs, q)
+    if strict and len(found) == 1 and not exact:
+        raise NotFound(f"Точного совпадения нет, похожий чат — «{found[0]['title']}» ({found[0]['peer_id']}). Для отправки и изменений "
+                       "укажите id, @ник или название целиком.")
     if len(found) == 1:
         others = [r for r in recs if q.casefold() in r["title"].casefold() and r is not found[0]]
         if exact and others and not re.fullmatch(r"-?\d+", q):  # точное совпадение побеждает — но не молча
@@ -1943,21 +2103,50 @@ async def transcribe_one(client, peer, m):
     return None
 
 
-async def transcribe_all(client, items, limit):
-    """({id(сообщения): текст}, пометка для шапки) по парам (сообщение, peer). Пауза Telegram — стоп, не падение."""
+async def has_premium(client):
+    """(есть ли Premium у этого аккаунта; None — не узнать, почему)."""
+    try:
+        me = await client.get_me()
+    except FLOOD_ERRORS as e:  # выгрузка уже получена — не теряем её из-за проверки Premium
+        remember_flood(e.seconds)
+        return None, f"Telegram просит паузу {e.seconds} с"
+    except ACCOUNT_ERRORS:
+        raise
+    except RPCError as e:
+        return None, f"ошибка {type(e).__name__}"
+    return (None, "Telegram не ответил, чей это аккаунт") if me is None else (bool(getattr(me, "premium", False)), "")
+
+
+async def choose_voice(client, items, args):
+    """--voice-auto: есть Premium — расшифровывает Telegram (--voice), нет — записи скачиваются для tg_voice.py (--voice-files).
+    Выбор остаётся в args: watch делает его один раз. Не узнали — ни того, ни другого. Возвращает пометку для шапки."""
+    if not any(m.voice or m.video_note for m, _ in items):
+        return ""
+    premium, why = await has_premium(client)
+    if premium is None:
+        return f"голосовые не расшифрованы и не скачаны: не удалось узнать, есть ли у аккаунта Telegram Premium ({why}). Повторите позже"
+    args.voice_auto = "chosen"  # не False: --files-dir при этом флаге всего подряд не скачивает
+    args.voice, args.voice_files = premium, not premium
+    return "" if premium else ("у аккаунта нет Telegram Premium — голосовые и кружки скачиваются, расшифровать их на этом компьютере: "
+                               "tg_voice.py ВЫГРУЗКА")
+
+
+async def transcribe_all(client, items, limit, premium=None):
+    """({id(сообщения): текст}, пометка для шапки) по парам (сообщение, peer). Пауза Telegram — стоп, не падение.
+    premium — уже известно, что он есть (--voice-auto)."""
     voices = [(m, peer) for m, peer in items if m.voice or m.video_note]
     if not voices:
         return {}, ""
     until = flood_until("transcribe")
     if until > time.time():
         return {}, f"голосовые не расшифрованы: Telegram ограничил расшифровку до {datetime.fromtimestamp(until):%H:%M}"
-    try:
-        me = await client.get_me()
-    except FLOOD_ERRORS as e:  # выгрузка уже получена — не теряем её из-за проверки Premium
-        remember_flood(e.seconds)
-        return {}, f"голосовые не расшифрованы: Telegram просит паузу {e.seconds} с"
-    if not getattr(me, "premium", False):
-        return {}, "голосовые не расшифрованы: у аккаунта нет Telegram Premium"
+    if premium is None:
+        premium, why = await has_premium(client)
+        if premium is None:
+            return {}, f"голосовые не расшифрованы: {why}"
+    if not premium:
+        return {}, ("голосовые не расшифрованы: у аккаунта нет Telegram Premium. Без него — на этом компьютере: та же команда с "
+                    "--voice-files вместо --voice, затем tg_voice.py ВЫГРУЗКА")
     out, done, failed, stopped = {}, 0, 0, ""
     for m, peer in voices[:limit]:
         try:
@@ -2122,13 +2311,14 @@ def name_topics(lines, topic_at, topics):
 
 def needs_later(m, args):
     """Нужна ли сообщению доработка после чтения (enrich): автор без данных (complete_senders), недочитанный длинный пост
-    (complete_rich), проверка фактов без текста (complete_factchecks), голосовое при --voice, вложения при --files, --audio и --look.
+    (complete_rich), проверка фактов без текста (complete_factchecks), голосовое при --voice и --voice-auto, вложения при --files,
+    --audio и --look.
     Такие history держит целиком, остальные сразу — строкой."""
     s = m.sender
     return bool((s is not None and getattr(s, "min", False) and not username_of(s))
                 or (m.rich_message and getattr(m.rich_message, "part", False))
                 or needs_factcheck(m)
-                or (getattr(args, "voice", False) and (m.voice or m.video_note))
+                or ((getattr(args, "voice", False) or getattr(args, "voice_auto", False)) and (m.voice or m.video_note))
                 or (wants_files(args) and any(reason != "" for *_, reason in picks(m, args))))
 
 
@@ -2401,15 +2591,17 @@ def attachments(m):
 def skip_reason(a, args):
     """None — скачиваем; иначе — почему нет: текст для сводки или "" (об этом виде и не просили).
     --files (или --files-dir без --audio) — документы, фото, аудиофайлы; --audio — голосовые и аудиофайлы;
-    --video — ещё видео и кружки."""
-    audio = getattr(args, "audio", False)
+    --video — ещё видео и кружки; --voice-files — голосовые и кружки, а одно оно — только их."""
+    audio, files, voices = (getattr(args, x, False) for x in ("audio", "files", "voice_files"))
     if a.ttl and a.kind in ("видео", "кружок", "голосовое"):
         return None  # не скачается ни с каким флагом: download_all пометит «исчезающее», а не посоветует флаг
+    if voices and a.kind in ("голосовое", "кружок"):
+        return None
     if a.kind in ("видео", "кружок"):
-        return None if getattr(args, "video", False) else f"{a.kind} (нужен --video)"
+        return None if getattr(args, "video", False) else "" if voices and not (audio or files) else f"{a.kind} (нужен --video)"
     if a.kind == "голосовое":
         return None if audio else "голосовое (нужен --audio)"
-    if a.kind == "аудио" or not audio or getattr(args, "files", False):
+    if files or (audio and a.kind == "аудио") or not (audio or voices):
         return None
     return ""
 
@@ -2526,6 +2718,8 @@ async def save_one(client, folder, name, a, look=False):
                     problem = None
     except (*FLOOD_ERRORS, ReadOnlyViolation, *ACCOUNT_ERRORS):
         raise  # пауза, защита, ограничение аккаунта — для всего скачивания, а не пометка у одного файла
+    except DcRefused as e:  # следующие файлы с этого DC клиент отклонит сам, без запросов; с других — скачаются
+        problem = e.message
     except Exception as e:
         problem = type(e).__name__
     finally:
@@ -2611,7 +2805,7 @@ async def download_all(client, msgs, args, title):
             done, used = done + 1, used + os.path.getsize(path)
         else:
             mark[a.key] = f"[не скачано: {problem}]"
-            skipped["ошибки"] += 1
+            skipped[DC_REFUSED if problem == DC_REFUSED else "ошибки"] += 1
         await asyncio.sleep(FILE_PAUSE)
     others = f"; не скачано: {counted(skipped)}" if skipped else ""
     return notes, f"скачано {done} ({size_text(used)}) в {folder}{others}{stopped}"
@@ -2699,7 +2893,7 @@ async def complete_senders(client, items):
 
 async def enrich(client, items, args, title, reacted=()):
     """После чтения, по парам (сообщение, peer): длинные посты целиком, проверки фактов, свои эмодзи реакций (и у reacted —
-    реакций, отложенных take_reactions), --voice, --files, --look.
+    реакций, отложенных take_reactions), --voice, --voice-auto, --files, --look.
     (расшифровки, пометки о файлах, строки для шапки и stdout). Посты — первыми: скачиваются вложения полной версии."""
     transcripts, file_notes, notes = {}, {}, ""
     await complete_senders(client, items)
@@ -2709,8 +2903,12 @@ async def enrich(client, items, args, title, reacted=()):
     notes += f"\nПроверка фактов: {note}" if note else ""
     note = await complete_emoji(client, [m for m, _ in items] + list(reacted))
     notes += f"\nСвои эмодзи в реакциях: {note}" if note else ""
+    auto = getattr(args, "voice_auto", False)
+    if auto is True:
+        note = await choose_voice(client, items, args)
+        notes += f"\nРасшифровка: {note}" if note else ""
     if getattr(args, "voice", False):
-        transcripts, note = await transcribe_all(client, items, args.voice_max)
+        transcripts, note = await transcribe_all(client, items, args.voice_max, premium=True if auto else None)
         notes += f"\nРасшифровка: {note}" if note else ""
     if wants_files(args):
         file_notes, note = await download_all(client, [m for m, _ in items], args, title)
@@ -2749,7 +2947,8 @@ async def cmd_status(args):
     async with session() as client:
         me = await client.get_me()
     username = f" (@{one_line(me.username)})" if me.username else ""
-    premium = "есть — голосовые расшифровываются (--voice)" if getattr(me, "premium", False) else "нет"
+    premium = ("есть — голосовые расшифровывает Telegram" if getattr(me, "premium", False)
+               else "нет — голосовые расшифровываются на этом компьютере (--voice-auto, затем tg_voice.py)")
     print(f"Аккаунт tg-read «{_ACTIVE}»: вошли как {display(me)}{username}. Telegram Premium: {premium}.")
 
 
@@ -2846,6 +3045,16 @@ async def cmd_folders(args):
     print(data_block([f"«{folder_title(f)}»" for f in folders] or ["папок нет"]))
 
 
+def unread_by_other(d, rec):
+    """Последнее сообщение чата — ваше, и его ещё не прочитали (read_outbox_max_id из того же списка). Сколько таких подряд,
+    список не говорит: в нём одно последнее сообщение, а номера в личных чатах общие на весь аккаунт — без нового запроса не узнать."""
+    m, seen = getattr(d, "message", None), getattr(getattr(d, "dialog", None), "read_outbox_max_id", None)
+    if (rec["kind"] == "канал" or rec["type"] == "InputPeerSelf" or not getattr(m, "out", False)
+            or not isinstance(seen, int) or m.id <= seen):
+        return ""
+    return "\tваше последнее не прочитано"
+
+
 async def cmd_chats(args):
     rows, recs, items = [], [], []
     async with session() as client:
@@ -2863,10 +3072,10 @@ async def cmd_chats(args):
                 forum = " · форум" if getattr(d.entity, "forum", False) else ""
                 rows.append(
                     f"{rec['peer_id']}\t{rec['kind']}{forum}\t«{rec['title']}»{at}"
-                    f"\tнепрочитано {d.unread_count}\tпоследнее {local(d.date)}"
+                    f"\tнепрочитано {d.unread_count}\tпоследнее {local(d.date)}{unread_by_other(d, rec)}"
                 )
     save_dialogs(recs, items)
-    print("id\tтип\tназвание\tнепрочитано\tпоследнее сообщение")
+    print("id\tтип\tназвание\tнепрочитано\tпоследнее сообщение\tне прочитано собеседником (если есть)")
     print(data_block(rows or ["ничего не найдено"]))
 
 
@@ -3791,7 +4000,7 @@ class Watch:
                     a.files_max -= 1
                     a.files_mb -= x.size / 1e6
             if a.files_max <= 0 or a.files_mb <= 0:
-                a.files, a.audio, a.look, a.files_dir = False, False, False, None
+                a.files, a.audio, a.voice_files, a.look, a.files_dir = False, False, False, False, None
                 self.limits.append(f"Файлы: лимит --files-max/--files-mb на всё отслеживание исчерпан в {now_stamp()}")
 
     async def poll(self, client, recheck):
@@ -4628,10 +4837,12 @@ def profile_target(q):
 
 def profile_extras(args, target):
     """Запросы profile сверх ALLOWED — только под то, что попросили: номер, фото (со скачиванием), общие чаты,
-    участники, похожие каналы, подарки, истории (с превью), проверка ссылки-приглашения."""
+    участники, похожие каналы, подарки, истории (с превью), проверка ссылки-приглашения. SEND_AS — без флага: это
+    строка профиля группы или канала, у человека, номера и приглашения её не спрашиваем."""
     return ((PHONE if target[0] == "phone" and args.msg is None else set())
             | (PROFILE_PHOTOS | DOWNLOAD if args.photos else set()) | (PROFILE_COMMON if args.common else set())
-            | (MEMBERS if args.members or args.admins else set()) | (SIMILAR if args.similar else set())
+            | (set() if target[0] in ("phone", "invite") else SEND_AS)
+            | (MEMBERS if args.members or args.admins or args.banned else set()) | (SIMILAR if args.similar else set())
             | (GIFTS if args.gifts else set()) | (STORIES | DOWNLOAD if args.stories else set())
             | (INVITE if target[0] == "invite" else set()))
 
@@ -4775,6 +4986,74 @@ def photo_text(p):
     return f"id {p.id}, {local(p.date)}, видео: {video}"
 
 
+ADMIN_RIGHTS_TEXT = {
+    "change_info": "менять профиль чата", "post_messages": "публиковать", "edit_messages": "править чужие посты",
+    "delete_messages": "удалять сообщения", "ban_users": "блокировать", "invite_users": "приглашать",
+    "pin_messages": "закреплять", "add_admins": "назначать админов", "anonymous": "анонимно", "manage_call": "вести видеочаты",
+    "manage_topics": "управлять темами", "post_stories": "публиковать истории", "edit_stories": "править истории",
+    "delete_stories": "удалять истории", "manage_direct_messages": "отвечать на сообщения каналу", "other": "прочее"}
+BANNED_RIGHTS_TEXT = {
+    "send_messages": "писать", "send_media": "медиа", "send_stickers": "стикеры", "send_gifs": "гифки", "send_games": "игры",
+    "send_inline": "боты в строке", "embed_links": "превью ссылок", "send_polls": "опросы", "change_info": "менять профиль чата",
+    "invite_users": "приглашать", "pin_messages": "закреплять", "manage_topics": "темы", "send_photos": "фото",
+    "send_videos": "видео", "send_roundvideos": "кружки", "send_audios": "аудио", "send_voices": "голосовые",
+    "send_docs": "файлы", "send_plain": "текст"}
+
+
+def rights_text(rights, names):
+    """Включённые права словами; незнакомое право (новый слой) — своим именем."""
+    return ", ".join(names.get(k, k) for k, v in vars(rights).items() if v is True) if rights is not None else ""
+
+
+def ban_text(rights):
+    """Запрет участника: «исключён» (не видит чат) или «ограничен, нельзя: …», и до какого срока."""
+    if rights is None:
+        return "запретов нет"
+    if getattr(rights, "view_messages", False):
+        what = "исключён"
+    else:
+        denied = rights_text(rights, BANNED_RIGHTS_TEXT)
+        if not denied:
+            return "запретов нет"
+        what = f"ограничен, нельзя: {denied}"
+    until = rights.until_date  # 0, 1970 год и год 2038 — бессрочно
+    return what + (f", до {local(until)}" if isinstance(until, datetime) and 1971 < until.year < 2038 else ", бессрочно")
+
+
+def bot_info_lines(info, whose=""):
+    """Описание, команды и кнопка меню бота (botInfo)."""
+    out = []
+    if info.description:
+        out.append(f"бот{whose} — описание: " + body(info.description))
+    if info.commands:
+        out.append(f"бот{whose} — команды: " + " · ".join(
+            f"/{one_line(c.command, 40)} — {one_line(c.description, 100)}" for c in info.commands[:100]))
+    menu = getattr(info, "menu_button", None)
+    if isinstance(menu, types.BotMenuButton):
+        out.append(f"бот{whose} — кнопка меню: «{one_line(menu.text, NAME_MAX)}» ({one_line(menu.url, 1000)})")
+    if getattr(info, "privacy_policy_url", None):
+        out.append(f"бот{whose} — политика конфиденциальности: {one_line(info.privacy_policy_url, 1000)}")
+    return out
+
+
+def bot_lines(fu, user):
+    """Что о боте говорит его профиль: описание, команды и что ему разрешено."""
+    out = bot_info_lines(fu.bot_info) if fu.bot_info else []
+    can = ["в группах видит все сообщения" if user.bot_chat_history else "в группах видит только команды и ответы ему",
+           "в группы не добавляется" if user.bot_nochats else "можно добавить в группы"]
+    can += [text for attr, text in (
+        ("bot_inline_placeholder", "работает в строке ввода"), ("bot_inline_geo", "просит место в строке ввода"),
+        ("bot_business", "подключается к Telegram Business"), ("bot_has_main_app", "есть мини-приложение"),
+        ("bot_can_edit", "это ваш бот")) if getattr(user, attr, None)]
+    can += [text for attr, text in (("bot_can_manage_emoji_status", "вы разрешили менять ваш эмодзи-статус"),) if getattr(fu, attr, None)]
+    out.append("бот — что может: " + ", ".join(can))
+    for attr, where in (("bot_group_admin_rights", "группе"), ("bot_broadcast_admin_rights", "канале")):
+        rights = rights_text(getattr(fu, attr, None), ADMIN_RIGHTS_TEXT)
+        if rights:
+            out.append(f"бот — какие права админа просит в {where}: {rights}")
+    return out
+
+
 def user_lines(fu, user, chats=()):
     """Строки «поле: значение» профиля человека: всё из Telegram — через one_line/body, имена — в «…» и с NAME_MAX.
     Нет поля — скрыто или не задано (это пишет шапка), а не «пусто»."""
@@ -4827,8 +5106,10 @@ def user_lines(fu, user, chats=()):
         out.append(f"бизнес — вступление: «{one_line(intro.title, NAME_MAX)}»"
                    + (f" — {body(intro.description)}" if intro.description else ""))
     out.append(f"общих чатов: {fu.common_chats_count}")
+    if user.bot:
+        out += bot_lines(fu, user)
     stories = bool(user.stories_max_id) or bool(getattr(fu.stories, "stories", None))
-    out.append("истории: " + ("есть активные (их tg-read не читает; закреплённые в профиле — --stories)" if stories
+    out.append("истории: " + ("есть активные (tg_read.py stories КТО; закреплённые в профиле — --stories)" if stories
                               else "активных не видно"))
     photos = (("фото профиля (настоящее)", fu.profile_photo), ("фото, которое поставили вы", fu.personal_photo),
               ("публичное фото (fallback)", fu.fallback_photo))
@@ -5070,11 +5351,19 @@ async def profile_stories(client, peer, args, title):
         note = f"; дальше не получены: Telegram просит паузу {e.seconds} с"
     except RPCError as e:
         note = f"; {'дальше ' if items else ''}не получены ({type(e).__name__})"
+    lines, saved, done = await save_stories(client, peer, items, top, args, title)
+    more = f" из {total}" if isinstance(total, int) and total > len(items) else ""
+    return lines, f"Истории (закреплённые в профиле): {len(items)}{more}{note}{saved}", done
+
+
+async def save_stories(client, peer, items, top, args, title, look=True):
+    """(строки историй, пометка о скачанном, скачано превью). look=False — только сведения. У активных историй (команда stories)
+    после сведений — подпись: её видно без открытия и так, в ответе Telegram."""
     lines, done, used, stopped, folder = [], 0, 0, "", None
     dl_until = flood_until("download")
-    if dl_until > time.time():
+    if look and dl_until > time.time():
         stopped = f"Telegram ограничил скачивание до {datetime.fromtimestamp(dl_until):%H:%M}"
-    elif items:
+    elif look and items:
         try:
             folder = files_dir(args, title)
         except OSError as e:
@@ -5088,6 +5377,10 @@ async def profile_stories(client, peer, args, title):
         mark = ""
         if a is None:
             mark = f"[{what}]"
+        elif not look:
+            pass
+        elif done >= getattr(args, "files_max", STORIES_MAX):
+            mark = "[не скачано: больше --files-max]"
         elif stopped:
             mark = f"[не скачано: {stopped}]"
         elif used + a.size > args.files_mb * 1e6:
@@ -5119,13 +5412,16 @@ async def profile_stories(client, peer, args, title):
             else:
                 mark = f"[не скачано: {problem}]"
             await asyncio.sleep(FILE_PAUSE)
-        lines.append(story_line(n, item, top, what if a is not None else "") + f" {mark}")
-    more = f" из {total}" if isinstance(total, int) and total > len(items) else ""
+        line = story_line(n, item, top, what if a is not None else "") + (f" {mark}" if mark else "")
+        if getattr(args, "cmd", "") == "stories":
+            line += f", до {local(item.expire_date)}" + (", только для близких друзей" if item.close_friends else "")
+            line += f"\n    подпись к истории: {body(linked(item.caption, item.entities))}" if item.caption else ""
+        lines.append(line)
+    if not items or not look:
+        return lines, "", done
     where = f" в {folder}" if folder and done else ""
-    head = f"Истории (закреплённые в профиле): {len(items)}{more}{note}"
-    if items:
-        head += f"; превью скачано {done} ({size_text(used)}){where}" + (f"; остальные — нет: {stopped}" if stopped else "")
-    return lines, head, done
+    return lines, (f"; превью скачано {done} ({size_text(used)}){where}"
+                   + (f"; остальные — нет: {stopped}" if stopped else "")), done
 
 
 def user_input_peer(input_user):
@@ -5235,7 +5531,7 @@ async def user_profile(client, input_user, args):
         lines += rows
         notes.append(note)
         done += got
-    if args.members or args.admins or args.similar:
+    if args.members or args.admins or args.banned or args.similar:
         notes.append("Участники и похожие каналы: бывают только у групп и каналов — не запрашивались")
     return display(user), ("бот" if user.bot else "человек"), user.id, lines, notes, done
 
@@ -5325,6 +5621,95 @@ async def chat_members(client, rec, fc, users, args):
     return rows, f"{what.capitalize()}: {len(rows)}{more}{note}"
 
 
+async def chat_banned(client, rec, flt, what, cap):
+    """(строки, пометка): исключённые (Kicked) или ограниченные (Banned) — channels.getParticipants, как chat_members. Видят
+    только админы."""
+    if rec["type"] != "InputPeerChannel":
+        return [], f"{what}: бывают только у супергрупп и каналов"
+    until = flood_until("members")
+    if until > time.time():
+        return [], f"{what}: не получены — Telegram ограничил {FLOOD_LABELS['members']} до {datetime.fromtimestamp(until):%H:%M}"
+    rows, offset, total, note = [], 0, None, ""
+    try:
+        while offset < cap:
+            if offset:
+                await asyncio.sleep(SEARCH_PAUSE)
+            limit = min(MEMBERS_PAGE, cap - offset)
+            r = await client(functions.channels.GetParticipantsRequest(
+                channel=input_channel(rec), filter=flt, offset=offset, limit=limit, hash=0))
+            if not isinstance(r, types.channels.ChannelParticipants):
+                break
+            known, total = page_entities(r), r.count
+            offset += limit
+            for p in r.participants:
+                pid = utils.get_peer_id(p.peer) if isinstance(p, types.ChannelParticipantBanned) else None
+                if pid is not None and pid != TELEGRAM_SERVICE_CHAT:
+                    rows.append(f"{what[:-1].lower()}й: {person_cells(pid, known)}\t{ban_text(p.banned_rights)}\t"
+                                f"с {local(p.date)}\tкем: {person(p.kicked_by)}")
+            if not r.participants or offset >= total:
+                break
+    except ACCOUNT_ERRORS:
+        raise
+    except FLOOD_ERRORS as e:
+        remember_flood(e.seconds, "members")
+        note = f"; дальше не листали: Telegram просит паузу {e.seconds} с"
+    except RPCError as e:
+        if not rows and rpc_name(e) == "CHAT_ADMIN_REQUIRED":
+            return [], f"{what}: список видят только админы"
+        note = f"; {'дальше ' if rows else ''}не получены ({type(e).__name__})"
+    more = f" из {total}" if isinstance(total, int) and total > len(rows) else ""
+    return rows, f"{what}: {len(rows)}{more}{note}"
+
+
+def invite_terms(invite):
+    """Условия ссылки-приглашения. Адреса здесь нет: по нему вступит любой, кто его увидит, — печатает его только profile --invite-link."""
+    parts = []
+    if invite.title:
+        parts.append(f"«{one_line(invite.title, NAME_MAX)}»")
+    if invite.revoked:
+        parts.append("отозвана")
+    if invite.request_needed:
+        parts.append("вступление по одобрению")
+    if invite.expire_date:
+        parts.append(f"до {local(invite.expire_date)}")
+    if invite.usage_limit:
+        parts.append(f"не больше {invite.usage_limit} вступлений")
+    if invite.usage:
+        parts.append(f"вступили {invite.usage}")
+    return parts
+
+
+async def send_as_line(client, rec, chat, fc):
+    """[строка «писать можно от имени: …»] — channels.getSendAs: канал или супергруппа, где вы состоите и можете писать.
+    Профиль уже получен, поэтому отказ и пауза — не падение."""
+    if rec["type"] != "InputPeerChannel" or getattr(chat, "left", True) or (
+            getattr(chat, "broadcast", False) and not (getattr(chat, "creator", False) or getattr(chat, "admin_rights", None))):
+        return []
+    if flood_until("profile") > time.time():
+        return []
+    try:
+        r = await client(functions.channels.GetSendAsRequest(peer=input_peer(rec)))
+    except ReadOnlyViolation:
+        return [f"писать можно от имени: неизвестно — {OLD_DAEMON}"]
+    except ACCOUNT_ERRORS:
+        raise
+    except FLOOD_ERRORS as e:
+        remember_flood(e.seconds, "profile")
+        return []
+    except RPCError as e:
+        return [f"писать можно от имени: Telegram не сказал ({one_line(rpc_name(e), 60)})"]
+    known, now = page_entities(r), getattr(fc, "default_send_as", None)
+    now = utils.get_peer_id(now) if now is not None else None
+    rows = []
+    for x in r.peers:
+        pid = utils.get_peer_id(x.peer)
+        if pid != TELEGRAM_SERVICE_CHAT:
+            ent = known.get(pid)
+            rows.append((f"«{display(ent)}» " if ent is not None else "") + f"(id {pid}{', нужен Premium' if x.premium_required else ''}"
+                        f"{', выбрано сейчас' if pid == now else ''})")
+    return ["писать можно от имени: " + ", ".join(rows)] if rows else []
+
+
 async def similar_channels(client, rec):
     """(строки похожих каналов, пометка): channels.getChannelRecommendations — только для канала."""
     if rec["type"] != "InputPeerChannel" or rec["kind"] != "канал":
@@ -5382,6 +5767,14 @@ async def chat_profile(client, rec, args):
                      + f"(id {utils.get_peer_id(PeerChannel(linked))})")
     text = photo_text(fc.chat_photo)
     lines.append(f"фото чата: {text}" if text else "фото чата: нет")
+    invite = getattr(fc, "exported_invite", None)
+    if isinstance(invite, types.ChatInviteExported):  # приходит только тем, кто может приглашать
+        where = one_line(invite.link, 200) if args.invite_link else "есть"
+        lines.append("ссылка-приглашение: " + ", ".join([where, *invite_terms(invite)]))
+    for info in getattr(fc, "bot_info", None) or []:
+        if info.user_id != TELEGRAM_SERVICE_CHAT:
+            lines += bot_info_lines(info, f" {person(info.user_id)}" if info.user_id else "")
+    lines += await send_as_line(client, rec, chat, fc)
     notes, done = [], 0
     if args.common:
         notes.append("Общие чаты: бывают только у людей — для группы и канала не запрашивались")
@@ -5420,6 +5813,11 @@ async def chat_profile(client, rec, args):
         rows, note = await chat_members(client, rec, fc, r.users, args)
         lines += rows
         notes.append(note)
+    if args.banned:
+        for flt, what in ((types.ChannelParticipantsKicked, "Исключённые"), (types.ChannelParticipantsBanned, "Ограниченные")):
+            rows, note = await chat_banned(client, rec, flt(q=""), what, args.members_max)
+            lines += rows
+            notes.append(note)
     if args.similar:
         rows, note = await similar_channels(client, rec)
         lines += rows
@@ -5486,8 +5884,8 @@ async def invite_profile(client, invite_hash, args):
         return title, what, pid, lines, notes, done
     lines = invite_lines(r)
     asked = [flag for flag, on in (("--photos", args.photos), ("--common", args.common),
-                                   ("--members", args.members or args.admins), ("--similar", args.similar),
-                                   ("--gifts", args.gifts), ("--stories", args.stories)) if on]
+                                   ("--members", args.members or args.admins), ("--banned", args.banned), ("--similar", args.similar),
+                                   ("--invite-link", args.invite_link), ("--gifts", args.gifts), ("--stories", args.stories)) if on]
     notes = [f"{', '.join(asked)}: недоступно — вы не участник, а tg-read не вступает"] if asked else []
     return one_line(r.title, NAME_MAX), "приглашение", "—", lines, notes, 0
 
@@ -5511,6 +5909,682 @@ async def cmd_profile(args):
     path = write_out(args.out, header, lines)
     if path:
         print(f"{path}\n«{title}»: профиль" + (f", файлов {done}" if args.stories else f", фото {done}" if args.photos else ""))
+
+
+# --- Чтение сверх переписки (28.12.2026): черновики, отложенные, контакты, звонки, журнал админов, статистика, приватность,
+# папка по ссылке, быстрые ответы, стикеры, активные истории ------------------------------------------------------------------
+
+
+def finish_messages(client, r, peer=None):
+    """Сообщения ответа с людьми и чатами из него же — чтобы format_message назвал автора; пустые пропускаем."""
+    known, out = page_entities(r), []
+    for m in getattr(r, "messages", None) or []:
+        if not isinstance(m, MessageEmpty):
+            m._finish_init(client, known, peer)
+            out.append(m)
+    return out
+
+
+async def cmd_drafts(args):
+    """Черновики по чатам — из списка диалогов (dialog.draft), без нового запроса."""
+    lines, recs, items = [], [], []
+    async with session() as client:
+        async for d in iter_dialogs(client):
+            rec = peer_record(d.entity)
+            recs.append(rec)
+            items.append(d)
+            draft = getattr(d.dialog, "draft", None)
+            if isinstance(draft, types.DraftMessage):
+                reply = getattr(draft.reply_to, "reply_to_msg_id", None)
+                parts = [f"черновик [{local(draft.date)}] «{rec['title']}» ({rec['kind']}, id {rec['peer_id']}):",
+                         f"[ответ на #{reply}]" if reply else "", "[с вложением]" if draft.media else "",
+                         body(linked(draft.message, draft.entities))]
+                lines.append(" ".join(x for x in parts if x))
+    save_dialogs(recs, items)
+    path = write_out(args.out, f"# Черновики · {now_stamp()}\n\nЧерновиков: {len(lines)}. Черновики в темах форумов Telegram в списке "
+                     "чатов не отдаёт — их здесь нет.", lines)
+    if path:
+        print(f"{path}\nЧерновиков: {len(lines)}")
+
+
+async def cmd_scheduled(args):
+    """Отложенные сообщения чата. Без дополнений (реакции, расшифровка): у отложенных свои номера, и запрос по ним попал бы в чужие."""
+    flood_check("scheduled")
+    async with session(SCHEDULED) as client:
+        rec = await resolve_chat(client, args.chat)
+        peer = input_peer(rec)
+        msgs = finish_messages(client, await client(functions.messages.GetScheduledHistoryRequest(peer=peer, hash=0)), peer)
+    msgs.sort(key=lambda m: (m.date, m.id))
+    header = (f"# «{rec['title']}» — отложенные сообщения\n\nТип: {rec['kind']} · id {rec['peer_id']} · сообщений {len(msgs)} · "
+              f"выгружено {now_stamp()}\nДата — когда сообщение уйдёт; 2038 год — «когда собеседник будет в сети». Номера #id — свои, "
+              "у отложенных: другим командам они не подходят.")
+    path = write_out(args.out, header, [format_message(m, reactions=False) for m in msgs])
+    if path:
+        print(f"{path}\n«{rec['title']}»: отложенных сообщений {len(msgs)}")
+
+
+async def cmd_contacts(args):
+    flood_check("contacts")
+    async with session(CONTACTS) as client:
+        r = await client(functions.contacts.GetContactsRequest(hash=0))
+    known = page_entities(r)
+    q, rows, total = (args.query or "").casefold(), [], 0
+    for c in getattr(r, "contacts", None) or []:
+        u = known.get(c.user_id)
+        if c.user_id == TELEGRAM_SERVICE_CHAT or u is None:
+            continue
+        total += 1
+        if q in display(u).casefold() or q in (username_of(u) or "").casefold():
+            rows.append((display(u).casefold(), f"{person_cells(c.user_id, known)}\t{'номер есть' if u.phone else '—'}\t"
+                         f"{'взаимный' if c.mutual else 'только у вас'}\t{status_text(u.status)}"))
+    rows = [row for _, row in sorted(rows)]
+    print("id\tимя\t@ник\tтелефон (номер не показываем)\tвзаимность\tпоследний визит")
+    print(data_block(rows[: args.limit] or ["ничего не найдено"]))
+    print(f"Контактов: {total}, подходит {len(rows)}" + (f", показаны первые {args.limit}" if len(rows) > args.limit else ""))
+
+
+async def cmd_blocked(args):
+    flood_check("contacts")
+    rows, offset, total, note = [], 0, None, ""
+    async with session(BLOCKED) as client:
+        while offset < args.limit:
+            if offset:
+                await asyncio.sleep(SEARCH_PAUSE)
+            limit = min(PAGE, args.limit - offset)
+            try:
+                r = await client(functions.contacts.GetBlockedRequest(offset=offset, limit=limit))
+            except FLOOD_ERRORS as e:
+                if not offset:
+                    raise
+                remember_flood(e.seconds, "contacts")
+                note = f". Telegram попросил паузу {e.seconds} с — дальше не листали"
+                break
+            known, offset = page_entities(r), offset + limit
+            total = getattr(r, "count", len(r.blocked))  # contacts.blocked — полный список, без count
+            rows += [f"{person_cells(pid, known)}\t{local(b.date)}" for b in r.blocked
+                     if (pid := utils.get_peer_id(b.peer_id)) != TELEGRAM_SERVICE_CHAT]
+            if not r.blocked or offset >= total:
+                break
+    print("id\tимя\t@ник\tзаблокирован")
+    print(data_block(rows or ["никто не заблокирован"]))
+    print(f"Показано: {len(rows)}" + (f" из {total} (предел — -n)" if total and total > len(rows) else "") + note)
+
+
+async def cmd_calls(args):
+    """Журнал звонков: messages.search без чата с фильтром звонков — единственный поиск без чата, который пропускает процесс."""
+    flood_check("search")
+    request = search_request(InputPeerEmpty(), kind=types.InputMessagesFilterPhoneCalls(missed=args.missed or None))
+    async with session() as client:
+        found = await paged_search(client, request, args.limit, pause=SEARCH_PAUSE, scope="search")
+    rows = []
+    for m in found.msgs:
+        a = getattr(m, "action", None)
+        what = call_note(m, a) if isinstance(a, types.MessageActionPhoneCall) else service_note(m) if a else "звонок"
+        rows.append(f"{local(m.date)}\t{what}\t{f'«{display(m.chat)}»' if m.chat else '—'}\t{utils.get_peer_id(m.peer_id)}\t#{m.id}")
+    print("дата\tзвонок\tс кем\tid чата\t#id")
+    print(data_block(rows or ["звонков нет"]))
+    print(f"Звонков: {len(rows)}" + ("" if found.complete else f" — это не все: {found.note or 'предел -n'}"))
+
+
+LOG_TYPES = ("join", "leave", "invite", "ban", "unban", "kick", "unkick", "promote", "demote", "info", "settings", "pinned", "edit",
+             "delete", "group_call", "invites", "send", "forums", "sub_extend", "edit_rank")
+
+
+def participant_text(p, known):
+    """«Имя» (@ник или id) — кем он стал (или был): участник, админ с правами, ограничен, исключён, вышел."""
+    peer = getattr(p, "peer", None)
+    pid = utils.get_peer_id(peer) if peer is not None else getattr(p, "user_id", None)
+    if isinstance(p, types.ChannelParticipantBanned):
+        state = ban_text(p.banned_rights)
+    elif isinstance(p, types.ChannelParticipantLeft):
+        state = "не участник"
+    else:
+        state = member_role(p, known.get(pid))
+        rights = rights_text(getattr(p, "admin_rights", None), ADMIN_RIGHTS_TEXT)
+        state += f", права: {rights}" if rights and state != "владелец" else ""
+    return who_text(pid, known), state
+
+
+def who_text(pid, known):
+    """Человек в строке журнала — как автор в выгрузке: «Имя (@ник)» или «Имя (id N)», без чужих скобок в имени."""
+    ent = known.get(pid)
+    name = display(ent).translate(_NAME_CHARS).strip() if ent is not None else ""
+    nick = username_of(ent) if ent is not None else None
+    return f"{name} ({'@' + nick if nick else f'id {pid}'})".strip()
+
+
+def log_value(v):
+    """Прежнее или новое значение настройки чата — коротко."""
+    if v is None or v == "":
+        return "—"
+    if isinstance(v, bool):
+        return "да" if v else "нет"
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, str):
+        return f"«{one_line(v, 500)}»"
+    if isinstance(v, list):
+        return ", ".join(log_value(x) for x in v[:20]) or "—"
+    if isinstance(v, types.ChatBannedRights):
+        return "нельзя: " + (rights_text(v, BANNED_RIGHTS_TEXT) or "ничего")
+    if isinstance(v, (types.ForumTopic, types.ForumTopicDeleted)):
+        return f"«{one_line(getattr(v, 'title', '') or 'удалена', NAME_MAX)}» (тема #{v.id})"
+    if isinstance(v, types.ChatInviteExported):
+        return f"({', '.join(invite_terms(v)) or 'без условий'})"
+    return "изменено" if not type(v).__name__.endswith("Empty") else "—"
+
+
+LOG_CHANGES = {
+    "ChangeAbout": "описание", "ChangeAvailableReactions": "разрешённые реакции", "ChangeEmojiStatus": "эмодзи-статус",
+    "ChangeEmojiStickerSet": "набор эмодзи", "ChangeHistoryTTL": "автоудаление, секунд", "ChangeLinkedChat": "связанный чат (id)",
+    "ChangeLocation": "место", "ChangePeerColor": "цвет", "ChangePhoto": "фото", "ChangeProfilePeerColor": "цвет профиля",
+    "ChangeStickerSet": "набор стикеров", "ChangeTitle": "название", "ChangeUsername": "ник", "ChangeUsernames": "ники",
+    "ChangeWallpaper": "обои", "DefaultBannedRights": "общие запреты участникам", "EditTopic": "тема", "PinTopic": "закреплённая тема",
+    "ToggleSlowMode": "медленный режим, секунд", "ExportedInviteEdit": "ссылка-приглашение"}
+LOG_TOGGLES = {
+    "ToggleAntiSpam": "антиспам", "ToggleAutotranslation": "автоперевод", "ToggleForum": "темы", "ToggleInvites": "приглашать могут все",
+    "ToggleNoForwards": "запрет копирования", "TogglePreHistoryHidden": "история скрыта от новых",
+    "ToggleSignatureProfiles": "профили авторов у постов", "ToggleSignatures": "подписи авторов"}
+LOG_PLAIN = {
+    "ParticipantJoin": "вступил", "ParticipantLeave": "вышел", "StartGroupCall": "начал видеочат",
+    "DiscardGroupCall": "завершил видеочат"}
+LOG_MESSAGES = {"DeleteMessage": "удалил сообщение", "SendMessage": "отправил сообщение", "StopPoll": "остановил опрос",
+                "UpdatePinned": "закрепил или открепил сообщение"}
+
+
+def log_action(client, a, known):
+    """Действие журнала словами. Незнакомое (новый слой) — именем класса, без падения."""
+    name = type(a).__name__.removeprefix("ChannelAdminLogEventAction")
+
+    def message(m):
+        if m is None or isinstance(m, MessageEmpty):
+            return "(пустое)"
+        m._finish_init(client, known, None)
+        return format_message(m, reactions=False)
+
+    if name in LOG_PLAIN:
+        return LOG_PLAIN[name]
+    if name in LOG_MESSAGES:
+        return f"{LOG_MESSAGES[name]}: {message(a.message)}"
+    if name == "EditMessage":
+        return f"исправил сообщение\n    прежний текст: {message(a.prev_message)}\n    новый текст: {message(a.new_message)}"
+    if name in LOG_TOGGLES:
+        return f"{LOG_TOGGLES[name]}: {'да' if a.new_value else 'нет'}"
+    if name == "ToggleGroupCallSetting":
+        return f"видеочат, новые участники без звука: {'да' if a.join_muted else 'нет'}"
+    if name in LOG_CHANGES:
+        old, new = ([v for k, v in vars(a).items() if k.startswith(p)] for p in ("prev_", "new_"))
+        return f"{LOG_CHANGES[name]}: {log_value(old[0] if old else None)} → {log_value(new[0] if new else None)}"
+    if name in ("ParticipantToggleAdmin", "ParticipantToggleBan", "ParticipantSubExtend"):
+        who, now = participant_text(a.new_participant, known)
+        return f"участник {who}: {participant_text(a.prev_participant, known)[1]} → {now}"
+    if name == "ParticipantInvite":
+        return f"добавил {participant_text(a.participant, known)[0]}"
+    if name in ("ParticipantJoinByInvite", "ParticipantJoinByRequest"):
+        approved = getattr(a, "approved_by", None)
+        return (f"вступил по ссылке {log_value(a.invite)}" if isinstance(a.invite, types.ChatInviteExported) else "вступил по заявке") + (
+            f", одобрил {who_text(approved, known)}" if approved else "")
+    if name in ("ParticipantMute", "ParticipantUnmute", "ParticipantVolume"):
+        what = {"Mute": "выключил звук", "Unmute": "включил звук", "Volume": "изменил громкость"}[name.removeprefix("Participant")]
+        return f"видеочат: {what} — {who_text(utils.get_peer_id(a.participant.peer), known)}"
+    if name == "ParticipantEditRank":
+        return f"титул {who_text(a.user_id, known)}: {log_value(a.prev_rank)} → {log_value(a.new_rank)}"
+    if name in ("ExportedInviteDelete", "ExportedInviteRevoke"):
+        return f"{'удалил' if name.endswith('Delete') else 'отозвал'} ссылку-приглашение {log_value(a.invite)}"
+    if name in ("CreateTopic", "DeleteTopic"):
+        return f"{'создал' if name == 'CreateTopic' else 'удалил'} тему {log_value(a.topic)}"
+    return f"другое действие ({one_line(name, 60)})"
+
+
+async def cmd_admin_log(args):
+    """«Недавние действия» группы или канала (за 48 часов): channels.getAdminLog, от новых к старым."""
+    flood_check("admin_log")
+    flt = types.ChannelAdminLogEventsFilter(**dict.fromkeys(args.type, True)) if args.type else None
+    lines, seen, max_id, note, complete = [], set(), 0, "", False
+    async with session(ADMIN_LOG) as client:
+        rec = await resolve_chat(client, args.chat)
+        if rec["type"] != "InputPeerChannel":
+            raise SystemExit("Журнал действий есть только у супергрупп и каналов.")
+        while len(lines) < args.limit:
+            if seen:
+                await asyncio.sleep(SEARCH_PAUSE)
+            try:
+                r = await client(functions.channels.GetAdminLogRequest(
+                    channel=input_channel(rec), q="", max_id=max_id, min_id=0, limit=PAGE, events_filter=flt))
+            except errors.ChatAdminRequiredError:
+                raise SystemExit(f"Журнал действий «{rec['title']}» видят только его админы.") from None
+            except FLOOD_ERRORS as e:
+                if not seen:
+                    raise
+                remember_flood(e.seconds, "admin_log")
+                note = f"Telegram попросил паузу {e.seconds} с — дальше не листали"
+                break
+            known, fresh = page_entities(r), [e for e in r.events if e.id not in seen]
+            if not fresh:  # журнал кончился — или страница пришла неполной, и что дальше, неизвестно
+                complete = not getattr(r, "_partial", False)
+                note = "" if complete else "страница журнала пришла неполной, старше не листали"
+                break
+            for e in fresh[: args.limit - len(lines)]:
+                seen.add(e.id)
+                try:
+                    what = log_action(client, e.action, known)
+                except (AttributeError, TypeError, ValueError, KeyError):  # новые поля — хотя бы вид действия
+                    what = f"действие не разобрано ({one_line(type(e.action).__name__, 60)})"
+                lines.append(f"событие [{local(e.date)}] {who_text(e.user_id, known)}: {what}")
+            max_id = min(seen)
+    tail = "" if complete else f"\nПоказано не всё: {note or 'предел -n'}"
+    header = (f"# «{rec['title']}» — недавние действия\n\nТип: {rec['kind']} · id {rec['peer_id']} · событий {len(lines)}"
+              + (f" · виды: {', '.join(args.type)}" if args.type else "")
+              + f" · выгружено {now_stamp()}\nНовые — первыми; Telegram хранит журнал 48 часов. "
+              f"События, связанные со служебным чатом Telegram, tg-read не показывает никогда.{tail}")
+    path = write_out(args.out, header, lines)
+    if path:
+        print(f"{path}\n«{rec['title']}»: событий {len(lines)}{tail}")
+
+
+# --- stats: числа и графики страницы «Статистика» ------------------------------------------------------------------------
+
+GRAPHS = {
+    "growth_graph": "рост", "followers_graph": "подписки и отписки", "members_graph": "вступили и вышли", "mute_graph": "уведомления",
+    "top_hours_graph": "часы активности", "interactions_graph": "просмотры и пересылки", "iv_interactions_graph": "быстрый просмотр",
+    "views_by_source_graph": "источники просмотров", "new_followers_by_source_graph": "откуда подписчики",
+    "new_members_by_source_graph": "откуда участники", "languages_graph": "языки", "reactions_by_emotion_graph": "реакции",
+    "story_interactions_graph": "просмотры историй", "story_reactions_by_emotion_graph": "реакции на истории",
+    "messages_graph": "сообщения", "actions_graph": "действия", "weekdays_graph": "дни недели", "views_graph": "просмотры и пересылки"}
+STAT_VALUES = {
+    "followers": "подписчиков", "views_per_post": "просмотров на пост", "shares_per_post": "пересылок на пост",
+    "reactions_per_post": "реакций на пост", "views_per_story": "просмотров на историю", "shares_per_story": "пересылок на историю",
+    "reactions_per_story": "реакций на историю", "members": "участников", "messages": "сообщений", "viewers": "читали", "posters": "писали"}
+
+
+class StatsUnavailable(RPCError):
+    """DcRefused от DC статистики."""
+
+
+async def stats_call(client, dc, request):
+    """Запрос статистики — на DC из channelFull.stats_dc: так же, как скачивание файла с другого DC (процесс сам переносит вход)."""
+    if dc is None:
+        return await client(request)
+    sender = await client._borrow_exported_sender(dc)
+    try:
+        return await client._call(sender, request)
+    except DcRefused:
+        raise StatsUnavailable(request, "статистика сейчас недоступна") from None
+    finally:
+        await client._return_exported_sender(sender)
+
+
+def number(v):
+    return f"{v:.2f}".rstrip("0").rstrip(".") if isinstance(v, float) else str(v)
+
+
+def graph_lines(label, data):
+    """Строки графика: по серии — сумма, наименьшее, наибольшее, первое → последнее и сам ряд (длинный — каждая N-я точка).
+    data — JSON из Telegram ({columns, types, names}): чужие данные, поэтому не числа и незнакомый вид — «не разобран»."""
+    try:
+        d = json.loads(data)
+        kinds, names = d["types"], d["names"]
+        columns = {c[0]: c[1:] for c in d["columns"]}
+        xs = next(columns[k] for k in columns if kinds.get(k) == "x")
+        if xs and xs[0] > 10**11:  # миллисекунды; по суткам — дни UTC, как у Telegram
+            daily = len(xs) < 2 or xs[1] - xs[0] >= 86_400_000
+            stamps = [datetime.fromtimestamp(x / 1000, UTC) for x in xs]
+            marks = [f"{t:%Y-%m-%d}" if daily else local(t) for t in stamps]
+        else:
+            marks = [str(int(x)) for x in xs]
+        step, out = max(1, math.ceil(len(xs) / SERIES_MAX)), []
+        for key, values in list(columns.items())[:40]:
+            if kinds.get(key) == "x" or not values:
+                continue
+            if not all(isinstance(v, (int, float)) for v in values):
+                raise ValueError(key)
+            row = ", ".join(f"{t} {number(v)}" for t, v in list(zip(marks, values, strict=True))[::step])
+            out.append(f"график «{label}» · {one_line(names.get(key, key), 80)}: сумма {number(sum(values))}, от {number(min(values))} до "
+                       f"{number(max(values))}, {number(values[0])} → {number(values[-1])}; "
+                       + (f"каждая {step}-я точка: " if step > 1 else "") + row)
+        return out or [f"график «{label}»: пусто"]
+    except (ValueError, TypeError, KeyError, AttributeError, IndexError, StopIteration, OverflowError, OSError):
+        return [f"график «{label}»: не разобран"]
+
+
+async def stat_graphs(client, dc, stats):
+    """Все графики ответа; отложенные (statsGraphAsync) — догрузить по одному с паузой. Пауза и отказ — пометкой."""
+    lines, stopped = [], ""
+    for field, label in GRAPHS.items():
+        g = getattr(stats, field, None)
+        if isinstance(g, types.StatsGraphAsync):
+            if stopped:
+                lines.append(f"график «{label}»: не получен — {stopped}")
+                continue
+            await asyncio.sleep(LOG_PAUSE)
+            try:
+                g = await stats_call(client, dc, functions.stats.LoadAsyncGraphRequest(token=g.token))
+            except ACCOUNT_ERRORS:
+                raise
+            except FLOOD_ERRORS as e:
+                remember_flood(e.seconds, "stats")
+                stopped = f"Telegram просит паузу {e.seconds} с"
+                lines.append(f"график «{label}»: не получен — {stopped}")
+                continue
+            except StatsUnavailable as e:
+                stopped = e.message
+                lines.append(f"график «{label}»: не получен — {stopped}")
+                continue
+            except RPCError as e:
+                lines.append(f"график «{label}»: не получен ({one_line(rpc_name(e), 60)})")
+                continue
+        if isinstance(g, types.StatsGraph):
+            lines += graph_lines(label, g.json.data)
+        elif isinstance(g, types.StatsGraphError):
+            lines.append(f"график «{label}»: данных нет ({one_line(g.error, 200)})")
+    return lines
+
+
+def stat_lines(s):
+    """Числа, посты и люди из stats.broadcastStats или stats.megagroupStats."""
+    out = [f"период: {local(s.period.min_date)} — {local(s.period.max_date)}"]
+    for field, label in STAT_VALUES.items():
+        v = getattr(s, field, None)
+        if isinstance(v, types.StatsAbsValueAndPrev):
+            out.append(f"{label}: {number(v.current)} (было {number(v.previous)})")
+    on = getattr(s, "enabled_notifications", None)
+    if on is not None and on.total:
+        out.append(f"уведомления включены: {number(on.part)} из {number(on.total)} ({on.part / on.total:.0%})")
+    for p in getattr(s, "recent_posts_interactions", None) or []:
+        what = f"пост #{p.msg_id}" if hasattr(p, "msg_id") else f"история {p.story_id}"
+        out.append(f"{what}: просмотров {p.views}, пересылок {p.forwards}, реакций {p.reactions}")
+    known = {utils.get_peer_id(u): u for u in getattr(s, "users", None) or []}
+    for field, text in (
+            ("top_posters", lambda t: f"пишет больше всех: {who_text(t.user_id, known)} — сообщений {t.messages}, в среднем знаков {t.avg_chars}"),
+            ("top_admins", lambda t: f"админ: {who_text(t.user_id, known)} — удалил {t.deleted}, исключил {t.kicked}, заблокировал {t.banned}"),
+            ("top_inviters", lambda t: f"приглашает: {who_text(t.user_id, known)} — {t.invitations}")):
+        out += [text(t) for t in getattr(s, field, None) or [] if t.user_id != TELEGRAM_SERVICE_CHAT]
+    return out
+
+
+async def post_forwards(client, dc, channel, msg_id, cap):
+    """(строки, пометка): открытые репосты поста — в публичных чатах и историях."""
+    items, known, note = await who_pages(
+        lambda r: stats_call(client, dc, r),
+        lambda offset, limit: functions.stats.GetMessagePublicForwardsRequest(channel=channel, msg_id=msg_id, offset=offset or "", limit=limit),
+        "forwards", cap, scope="stats")
+    lines = []
+    for f in items:
+        if isinstance(f, types.PublicForwardMessage) and not isinstance(f.message, MessageEmpty):
+            f.message._finish_init(client, known, None)
+            lines.append(format_message(f.message, with_chat=True, reactions=False))
+        elif isinstance(f, types.PublicForwardStory):
+            lines.append(f"репост в истории: {who_text(utils.get_peer_id(f.peer), known)}, история {f.story.id}")
+    return lines, f"Открытых репостов: {len(lines)}" + (f" ({note})" if note else "")
+
+
+async def cmd_stats(args):
+    try:
+        await show_stats(args)
+    except StatsUnavailable:
+        raise SystemExit("Статистика сейчас недоступна: сервер Telegram, где она лежит, не принял запрос. Остальные команды работают; "
+                         "повторите позже.") from None
+
+
+async def show_stats(args):
+    flood_check("stats")
+    async with session(STATS) as client:
+        rec = await resolve_chat(client, args.chat)
+        if rec["type"] != "InputPeerChannel":
+            raise SystemExit("Статистика есть только у каналов и супергрупп.")
+        channel = input_channel(rec)
+        fc = (await client(functions.channels.GetFullChannelRequest(channel))).full_chat
+        if not getattr(fc, "can_view_stats", False):
+            raise SystemExit(f"Статистику «{rec['title']}» Telegram вам не показывает: её видят админы, и только когда участников достаточно.")
+        dc, note = getattr(fc, "stats_dc", None), ""
+        if args.msg is not None:
+            s = await stats_call(client, dc, functions.stats.GetMessageStatsRequest(channel=channel, msg_id=args.msg))
+            lines = await stat_graphs(client, dc, s)
+            await asyncio.sleep(LOG_PAUSE)
+            try:
+                rows, note = await post_forwards(client, dc, channel, args.msg, args.limit)
+                lines += rows
+            except ACCOUNT_ERRORS:
+                raise
+            except FLOOD_ERRORS as e:
+                remember_flood(e.seconds, "stats")
+                note = f"Репосты не получены: Telegram просит паузу {e.seconds} с"
+            except RPCError as e:
+                note = f"Репосты не получены ({one_line(rpc_name(e), 60)})"
+        else:
+            make = functions.stats.GetBroadcastStatsRequest if rec["kind"] == "канал" else functions.stats.GetMegagroupStatsRequest
+            s = await stats_call(client, dc, make(channel=channel))
+            lines = stat_lines(s) + await stat_graphs(client, dc, s)
+    what = f"статистика поста #{args.msg}" if args.msg is not None else "статистика"
+    header = (f"# «{rec['title']}» — {what}\n\nТип: {rec['kind']} · id {rec['peer_id']} · выгружено {now_stamp()}\n"
+              "Числа и сжатые ряды графиков; сутки — по UTC." + (f"\n{note}" if note else ""))
+    path = write_out(args.out, header, lines)
+    if path:
+        print(f"{path}\n«{rec['title']}»: {what}, строк {len(lines)}" + (f"\n{note}" if note else ""))
+
+
+# --- privacy, folder-link, quick-replies, stickers, stories ---------------------------------------------------------------
+
+PRIVACY_KEYS = {
+    "StatusTimestamp": "последний визит", "PhoneNumber": "номер телефона", "AddedByPhone": "найти по номеру", "ProfilePhoto": "фото профиля",
+    "About": "о себе", "Birthday": "день рождения", "Forwards": "ссылка на вас при пересылке", "PhoneCall": "звонки",
+    "PhoneP2P": "прямое соединение в звонках (виден IP)", "ChatInvite": "приглашения в группы", "VoiceMessages": "голосовые вам",
+    "NoPaidMessages": "сообщения вам без оплаты", "StarGiftsAutoSave": "подарки сразу в профиле", "SavedMusic": "музыка в профиле"}
+
+
+def privacy_text(rules):
+    """Правила словами: кому можно, «кроме N» и «ещё можно N». Имён нет — только сколько."""
+    base, plus, minus, other = [], [], [], []
+    groups = {"AllowContacts": "контакты", "AllowCloseFriends": "близкие друзья", "AllowPremium": "Premium", "AllowBots": "боты"}
+    everyone = False
+    for r in rules:
+        name = type(r).__name__.removeprefix("PrivacyValue")
+        if name == "AllowAll":
+            everyone = True
+        elif name in groups:
+            base.append(groups[name])
+        elif name == "AllowUsers":
+            plus.append(f"людей: {len(r.users)}")
+        elif name == "AllowChatParticipants":
+            plus.append(f"участники чатов: {len(r.chats)}")
+        elif name == "DisallowUsers":
+            minus.append(f"людей: {len(r.users)}")
+        elif name == "DisallowChatParticipants":
+            minus.append(f"участники чатов: {len(r.chats)}")
+        elif name in ("DisallowContacts", "DisallowBots"):
+            minus.append("контакты" if name == "DisallowContacts" else "боты")
+        elif name != "DisallowAll":
+            other.append(one_line(name, 60))
+    text = "все" if everyone else ", ".join(base) or ("никто" if rules else "по умолчанию")
+    return (text + (f"; кроме — {', '.join(minus)}" if minus else "") + (f"; ещё можно — {', '.join(plus)}" if plus else "")
+            + (f"; незнакомые правила: {', '.join(other)}" if other else ""))
+
+
+async def cmd_privacy(args):
+    flood_check("privacy")
+    rows, note = [], ""
+    async with session(PRIVACY) as client:
+        for key, label in PRIVACY_KEYS.items():
+            if rows:
+                await asyncio.sleep(LOG_PAUSE)
+            try:
+                r = await client(functions.account.GetPrivacyRequest(key=getattr(types, "InputPrivacyKey" + key)()))
+                rows.append(f"{label}: {privacy_text(r.rules)}")
+            except ACCOUNT_ERRORS:
+                raise
+            except FLOOD_ERRORS as e:
+                if not rows:
+                    raise
+                remember_flood(e.seconds, "privacy")
+                note = f"\nПоказано не всё: Telegram просит паузу {e.seconds} с"
+                break
+            except RPCError as e:
+                rows.append(f"{label}: Telegram не сказал ({one_line(rpc_name(e), 60)})")
+    print("Приватность: что — кому видно или можно")
+    print(data_block(rows) + note)
+
+
+_ADDLIST = re.compile(r"^(?:(?:https?://)?(?:t\.me|telegram\.me)/addlist/|tg://addlist\?slug=)([A-Za-z0-9_-]{1,64})/?$", re.IGNORECASE)
+
+
+async def cmd_folder_link(args):
+    """Папка по ссылке до «Добавить»: chatlists.checkChatlistInvite. Вступление (joinChatlistInvite) — никогда."""
+    link = _ADDLIST.match(args.link.strip())
+    if not link:
+        raise SystemExit("Нужна ссылка на папку: t.me/addlist/…")
+    flood_check("profile")
+    async with session(CHATLIST) as client:
+        try:
+            r = await client(functions.chatlists.CheckChatlistInviteRequest(slug=link.group(1)))
+        except RPCError as e:
+            if rpc_name(e).startswith("INVITE_SLUG"):
+                raise SystemExit("Ссылка на папку недействительна или истекла.") from None
+            raise
+    known, already = page_entities(r), isinstance(r, types.chatlists.ChatlistInviteAlready)
+    rows = []
+    for peers, mark in (((r.already_peers, "уже у вас"), (r.missing_peers, "ещё нет у вас")) if already else ((r.peers, ""),)):
+        for pid in (utils.get_peer_id(p) for p in peers):
+            if pid == TELEGRAM_SERVICE_CHAT:
+                continue
+            ent = known.get(pid)
+            count = getattr(ent, "participants_count", None)
+            rows.append(f"{person_cells(pid, known)}\t{kind(ent) if ent is not None else '—'}\t"
+                        f"{f'участников {count}' if count else '—'}" + (f"\t{mark}" if mark else ""))
+    print("Папка по ссылке" + (f" уже добавлена у вас (id {r.filter_id})" if already else "") + "; tg-read ничего не добавляет")
+    print("id\tназвание\t@ник\tтип\tучастники")
+    print(data_block(([] if already else [f"папка: «{one_line(textof(r.title), NAME_MAX)}»"]) + (rows or ["чатов нет"])))
+
+
+async def cmd_quick_replies(args):
+    """Быстрые ответы Telegram Business: без названия — список с первым сообщением, с названием — все сообщения ответа."""
+    flood_check("quick")
+    lines = []
+    async with session(QUICK) as client:
+        r = await client(functions.messages.GetQuickRepliesRequest(hash=0))
+        found = list(getattr(r, "quick_replies", None) or [])
+        if args.name:
+            want = args.name.strip().lstrip("/").casefold()
+            found = [q for q in found if q.shortcut.casefold() == want]
+            if not found:
+                raise SystemExit("Такого быстрого ответа нет. Список — tg_read.py quick-replies")
+        tops = {m.id: m for m in finish_messages(client, r)}
+        for q in found[:QUICK_MAX]:
+            lines.append(f"## /{one_line(q.shortcut, NAME_MAX)} · сообщений {q.count}")
+            msgs = [tops[q.top_message]] if q.top_message in tops else []
+            if args.name:
+                msgs = finish_messages(client, await client(
+                    functions.messages.GetQuickReplyMessagesRequest(shortcut_id=q.shortcut_id, hash=0)))
+            lines += [format_message(m, reactions=False) for m in sorted(msgs, key=lambda m: m.id)] + [""]
+    path = write_out(args.out, f"# Быстрые ответы · {now_stamp()}\n\nОтветов: {len(found)}. Номера #id — свои, другим командам они не "
+                     "подходят." + ("" if args.name else " Показано первое сообщение каждого."), lines)
+    if path:
+        print(f"{path}\nБыстрых ответов: {len(found)}")
+
+
+_STICKER_LINK = re.compile(r"^(?:(?:https?://)?(?:t\.me|telegram\.me)/(?:addstickers|addemoji)/|tg://(?:addstickers|addemoji)\?set=)"
+                           r"([A-Za-z0-9_]{1,64})/?$", re.IGNORECASE)
+
+
+async def cmd_stickers(args):
+    """Установленные наборы стикеров, с названием — состав набора, с --look — ещё и картинки. Ничего не устанавливает."""
+    flood_check("stickers")
+    async with session(MY_STICKERS | (STICKERS if args.set else set()) | (DOWNLOAD if args.look else set())) as client:
+        link = _STICKER_LINK.match(args.set.strip()) if args.set else None
+        mine = [] if link else [s for s in getattr(await client(functions.messages.GetAllStickersRequest(hash=0)), "sets", None) or []]
+        if not args.set:
+            print("набор\tназвание\tстикеров\tпометки")
+            print(data_block([f"{one_line(s.short_name, 64)}\t«{one_line(s.title, NAME_MAX)}»\t{s.count}\t"
+                              + (", ".join(t for a, t in (("official", "от Telegram"), ("archived", "в архиве"), ("creator", "ваш"))
+                                           if getattr(s, a, None)) or "—") for s in mine[: args.limit]] or ["наборов нет"]))
+            print(f"Наборов: {len(mine)}" + (f", показаны первые {args.limit}" if len(mine) > args.limit else ""))
+            return
+        name = link.group(1) if link else next(
+            (s.short_name for s in mine if args.set.strip().casefold() in (s.title.casefold(), s.short_name.casefold())), args.set.strip())
+        if not re.fullmatch(r"[A-Za-z0-9_]{1,64}", name):
+            raise SystemExit("Такого набора среди установленных нет. Список — tg_read.py stickers; чужой набор — ссылкой t.me/addstickers/…")
+        try:
+            r = await client(functions.messages.GetStickerSetRequest(stickerset=types.InputStickerSetShortName(name), hash=0))
+        except errors.StickersetInvalidError:
+            raise SystemExit("Такого набора стикеров нет.") from None
+        emoji = collections.defaultdict(list)
+        for p in r.packs or []:
+            for i in p.documents:
+                emoji[i].append(one_line(p.emoticon, 16))
+        docs = [d for d in r.documents if isinstance(d, Document)]
+        marks, note = await save_stickers(client, docs, args, r.set.title) if args.look else ({}, "")
+    print("номер\tэмодзи\tвид" + ("\tкартинка" if args.look else ""))
+    kinds = {"image/webp": "картинка", "application/x-tgsticker": "анимация", "video/webm": "видео"}
+    print(data_block([f"набор: «{no_marks(one_line(r.set.title, NAME_MAX))}» ({one_line(r.set.short_name, 64)}), стикеров {r.set.count}"]
+                     + [f"{n}\t{' '.join(emoji[d.id]) or '—'}\t{kinds.get(d.mime_type, '—')}" + (f"\t{marks.get(d.id, '—')}" if args.look else "")
+                        for n, d in enumerate(docs, 1)]))
+    if note:
+        print(note)
+
+
+async def save_stickers(client, docs, args, title):
+    """({id документа: пометка}, итог): картинки стикеров — сам стикер или его кадр, как --look у переписки."""
+    until = flood_until("download")
+    if until > time.time():
+        return {}, f"Картинки не скачаны: Telegram ограничил скачивание до {datetime.fromtimestamp(until):%H:%M}"
+    try:
+        folder = files_dir(args, title)
+    except OSError as e:
+        return {}, f"Картинки не скачаны: папка недоступна ({one_line(str(e), 200) or type(e).__name__})"
+    marks, done, used, stopped = {}, 0, 0, ""
+    for n, d in enumerate(docs[: args.files_max], 1):
+        thumb, size, ext = None, d.size, ".webp"
+        if d.mime_type not in ("image/webp", "image/png") or d.size > STICKER_BYTES:
+            (thumb, size), ext = frame_size(d.thumbs), ".jpg"
+        if not size:
+            marks[d.id] = "[не скачано: картинки нет]"
+            continue
+        if used + size > args.files_mb * 1e6:
+            marks[d.id] = f"[не скачано: сверх --files-mb {args.files_mb}]"
+            continue
+        a = Attachment(("document", d.id), "кадр" if thumb else "", d, thumb, None, ext, size, False)
+        try:
+            path, problem = await save_one(client, folder, f"sticker-{n}-{int(d.id)}{ext}", a, look=True)
+        except FLOOD_ERRORS as e:
+            remember_flood(e.seconds, "download")
+            stopped = f"; остальные — нет: Telegram просит паузу {e.seconds} с"
+            break
+        if path:
+            marks[d.id] = f"[сохранено (недоверенный файл): {path}]"
+            done, used = done + 1, used + os.path.getsize(path)
+        else:
+            marks[d.id] = f"[не скачано: {problem}]"
+        await asyncio.sleep(FILE_PAUSE)
+    more = f"; остальные — сверх --files-max {args.files_max}" if len(docs) > args.files_max and not stopped else ""
+    return marks, f"Картинок скачано: {done} ({size_text(used)}) в {folder}{more}{stopped}"
+
+
+async def cmd_stories(args):
+    """Активные истории человека или канала: stories.getPeerStories. Просмотр не отмечается (см. PEER_STORIES)."""
+    flood_check("stories")
+    async with session(PEER_STORIES | STORIES | (DOWNLOAD if args.look else set())) as client:
+        rec = await resolve_chat(client, args.chat)
+        peer, note = input_peer(rec), ""
+        r = await client(functions.stories.GetPeerStoriesRequest(peer=peer))
+        items = [s for s in r.stories.stories if not isinstance(s, types.StoryItemDeleted)]
+        partial = [s.id for s in items if not isinstance(s, types.StoryItem) or s.min or s.media is None]
+        if partial:  # приходят сокращённо: только номер и дата
+            try:
+                full = await stories_by_id(client, peer, partial)
+                items = [full.get(s.id, s) for s in items]
+            except ACCOUNT_ERRORS:
+                raise
+            except FLOOD_ERRORS as e:
+                remember_flood(e.seconds, "stories")
+                note = f"; часть не получена: Telegram просит паузу {e.seconds} с"
+            except RPCError as e:
+                note = f"; часть не получена ({one_line(rpc_name(e), 60)})"
+        lines, saved, _ = await save_stories(client, peer, items, set(), args, rec["title"], look=args.look)
+    summary = f"активных историй {len(items)}{note}{saved}"
+    header = (f"# «{rec['title']}» — истории\n\nТип: {rec['kind']} · id {rec['peer_id']} · {summary} · выгружено {now_stamp()}\n"
+              "Просмотр не отмечен: tg-read историй не открывает.")
+    path = write_out(args.out, header, lines)
+    if path:
+        print(f"{path}\n«{rec['title']}»: {summary}")
 
 
 # --- Офлайн-команды над готовой выгрузкой: split (части для исчерпывающего чтения) и verify (проверка цитат) ---------------------
@@ -5974,6 +7048,264 @@ async def cmd_forms(args):
           "синонимы, другие слова и смысл — вторым проходом читателя.")
 
 
+# --- Запись: режимы write и full -------------------------------------------------------------------------------
+
+
+def command_name(args):
+    return f"{args.cmd} {args.action}" if args.cmd == "group" else args.cmd
+
+
+def access_of(reply):
+    """Режим из ответа процесса; процесс прежней версии поля не знает — он только читает."""
+    st = reply.get("status") if isinstance(reply, dict) else None
+    mode = st.get("access") if isinstance(st, dict) else None
+    return mode if mode in ACCESS_MODES else "read"
+
+
+async def cmd_access(args):
+    """Режим процесса (без запросов к Telegram). Менять его отсюда нельзя."""
+    link = DaemonLink(account=ACCOUNT)
+    await link.open()
+    try:
+        mode = access_of(await link.ask({"op": "status"}))
+    finally:
+        await link.close()
+    print(f"Режим: {mode} — {ACCESS_NAMES[mode]}. Изменить может только человек: tg-readd access")
+
+
+@contextlib.asynccontextmanager
+async def writing(args):
+    """Клиент, которому открыты запросы только этой команды. Ничего не повторяет (once): повтор отправил бы второе сообщение.
+    Режим проверяется до первого запроса к Telegram. Блокировку запуска команда берёт сама и только на подготовку: пока человек
+    отвечает на окно, другие чтения идут."""
+    name = command_name(args)
+    requests = WRITE_COMMANDS[name]
+    need = "write" if requests <= WRITE else "full"
+    async with session(extra_allowed=requests, once=True) as client:
+        mode = access_of(await client._link.ask({"op": "status"}))
+        if ACCESS_MODES.index(mode) < ACCESS_MODES.index(need):
+            raise SystemExit(f"Для {name} нужен режим {need} ({ACCESS_NAMES[need]}), а сейчас {mode} ({ACCESS_NAMES[mode]}). Ничего не сделано. "
+                             f"Включить может только человек, в своём терминале: /usr/local/opt/tg-readd/bin/tg-readd access {need}")
+        flood_check("write")
+        yield client
+
+
+async def write_call(client, request):
+    """Отправить пишущий запрос один раз. Обрыв — «неизвестно, выполнено ли», а не «повторите»."""
+    try:
+        return await client(request)
+    except ReadOnlyViolation as e:
+        raise SystemExit(f"Не выполнено: {one_line(e, 400)}") from None
+    except (DaemonDown, ConnectionError, errors.ServerError, errors.TimedOutError) as e:
+        raise SystemExit(UNKNOWN_WRITE.format(one_line(e, 200))) from None
+    except errors.PeerFloodError:
+        raise SystemExit("Не выполнено: Telegram счёл отправки рассылкой (PEER_FLOOD). До завтра tg-read ничего не отправит.") from None
+    except errors.MessageNotModifiedError:
+        raise SystemExit("Не выполнено: в сообщении уже этот текст.") from None
+
+
+def message_text(args):
+    """Текст из --text или stdin — как есть, без разметки."""
+    if args.text is not None:
+        text = args.text
+    elif sys.stdin.isatty():
+        raise SystemExit("Нет текста: передайте его через stdin или флагом --text.")
+    else:
+        try:
+            text = sys.stdin.buffer.read(1_000_000).decode("utf-8")
+        except UnicodeDecodeError:
+            raise SystemExit("Текст в stdin — не UTF-8.") from None
+    text = text.strip()
+    if not text:
+        raise SystemExit("Текст пустой — ничего не сделано.")
+    if len(text) > 4096:
+        raise SystemExit(f"Текст длиннее 4096 знаков ({len(text)}): Telegram такое одним сообщением не принимает.")
+    return text
+
+
+def input_channel(rec):
+    return types.InputChannel(rec["id"], rec["hash"])
+
+
+def is_channel(rec):
+    return rec["type"] == "InputPeerChannel"
+
+
+def sent_id(result, random_id):
+    """Номер отправленного сообщения из ответа Telegram; None — в ответе его нет."""
+    if isinstance(result, types.UpdateShortSentMessage):
+        return result.id
+    updates = getattr(result, "updates", None) or []
+    return next((u.id for u in updates if isinstance(u, types.UpdateMessageID) and u.random_id == random_id),
+                next((u.message.id for u in updates if isinstance(u, (types.UpdateNewMessage, types.UpdateNewChannelMessage))), None))
+
+
+async def cmd_send(args):
+    text = message_text(args)
+    async with writing(args) as client:
+        with single_run():
+            rec = await resolve_chat(client, args.chat, strict=True)
+        random_id = secrets.randbits(62) + 1
+        result = await write_call(client, functions.messages.SendMessageRequest(
+            peer=input_peer(rec), message=text, no_webpage=True, random_id=random_id,
+            reply_to=types.InputReplyToMessage(reply_to_msg_id=args.reply) if args.reply else None))
+    number = sent_id(result, random_id)
+    print(f"Отправлено в «{rec['title']}» ({rec['peer_id']}): " + (f"#{number}" if number else "номер сообщения Telegram не назвал"))
+
+
+async def cmd_edit(args):
+    text = message_text(args)
+    async with writing(args) as client:
+        with single_run():
+            rec = await resolve_chat(client, args.chat, strict=True)
+        await write_call(client, functions.messages.EditMessageRequest(peer=input_peer(rec), id=args.message, message=text, no_webpage=True))
+    print(f"Исправлено: #{args.message} в «{rec['title']}» ({rec['peer_id']})")
+
+
+async def cmd_react(args):
+    async with writing(args) as client:
+        with single_run():
+            rec = await resolve_chat(client, args.chat, strict=True)
+        await write_call(client, functions.messages.SendReactionRequest(
+            peer=input_peer(rec), msg_id=args.message, reaction=[types.ReactionEmoji(args.emoji)] if args.emoji else []))
+    print(("Реакция поставлена" if args.emoji else "Реакция снята") + f": #{args.message} в «{rec['title']}» ({rec['peer_id']})")
+
+
+async def cmd_mark_read(args):
+    async with writing(args) as client:
+        with single_run():
+            rec = await resolve_chat(client, args.chat, strict=True)
+            last = args.up_to or next((m.id for m in await client.get_messages(input_peer(rec), limit=1)), 0)
+        if not last:
+            print(f"В «{rec['title']}» нет сообщений — отмечать нечего.")
+            return
+        await write_call(client, functions.channels.ReadHistoryRequest(input_channel(rec), max_id=last) if is_channel(rec)
+                         else functions.messages.ReadHistoryRequest(input_peer(rec), max_id=last))
+    print(f"Прочитано до #{last}: «{rec['title']}» ({rec['peer_id']})")
+
+
+async def cmd_draft(args):
+    text = message_text(args)
+    async with writing(args) as client:
+        with single_run():
+            rec = await resolve_chat(client, args.chat, strict=True)
+        await write_call(client, functions.messages.SaveDraftRequest(peer=input_peer(rec), message=text, no_webpage=True))
+    print(f"Черновик сохранён: «{rec['title']}» ({rec['peer_id']}). Прежний черновик этого чата заменён.")
+
+
+async def own_chat_messages(client, rec, ids):
+    """Все ли сообщения есть именно в этом чате: в личных чатах и простых группах номера общие на весь аккаунт."""
+    found = {m.id for m in await client.get_messages(input_peer(rec), ids=ids) if m is not None}
+    missing = [i for i in ids if i not in found]
+    if missing:
+        raise SystemExit(f"В «{rec['title']}» нет сообщений: {', '.join(f'#{i}' for i in missing)}. Ничего не сделано.")
+
+
+async def cmd_delete(args):
+    ids = sorted(set(args.ids))
+    async with writing(args) as client:
+        with single_run():
+            rec = await resolve_chat(client, args.chat, strict=True)
+            if is_channel(rec) and args.for_me:
+                raise SystemExit("В каналах и супергруппах Telegram удаляет только у всех: --for-me здесь нет. Ничего не сделано.")
+            await own_chat_messages(client, rec, ids)
+        await write_call(client, functions.channels.DeleteMessagesRequest(input_channel(rec), ids) if is_channel(rec)
+                         else functions.messages.DeleteMessagesRequest(ids, revoke=not args.for_me))
+    print(f"Удалено {'у вас' if args.for_me else 'у всех'}: {', '.join(f'#{i}' for i in ids)} в «{rec['title']}» ({rec['peer_id']})")
+
+
+async def cmd_pin(args):
+    async with writing(args) as client:
+        with single_run():
+            rec = await resolve_chat(client, args.chat, strict=True)
+            await own_chat_messages(client, rec, [args.message])
+        unpin = args.cmd == "unpin"
+        await write_call(client, functions.messages.UpdatePinnedMessageRequest(
+            peer=input_peer(rec), id=args.message, unpin=unpin or None, silent=None if unpin or args.notify else True))
+    print(f"{'Откреплено' if unpin else 'Закреплено'}: #{args.message} в «{rec['title']}» ({rec['peer_id']})")
+
+
+cmd_unpin = cmd_pin
+
+
+async def find_person(client, args, rec):
+    """(InputUser, имя) по КТО или по автору сообщения --msg: у участника без @ника другого пути нет."""
+    if args.msg is None:
+        who = await resolve_chat(client, args.who, strict=True)
+        if who["type"] != "InputPeerUser":
+            raise SystemExit(f"«{who['title']}» — не другой человек. Ничего не сделано.")
+        return types.InputUser(who["id"], who["hash"]), who["title"]
+    m = await client.get_messages(input_peer(rec), ids=args.msg)
+    author = getattr(m, "sender", None)
+    if not isinstance(author, types.User) or author.is_self or author.access_hash is None:
+        raise SystemExit(f"У сообщения #{args.msg} нет автора, к которому можно обратиться. Ничего не сделано.")
+    refuse_service(author.id)
+    return types.InputUser(author.id, author.access_hash), display(author)
+
+
+async def group_request(client, args):
+    """(запрос, что получилось словами) для group; только читает."""
+    action = args.action
+    if action == "create":
+        people = []
+        for who in args.with_:
+            person_ref, _ = await find_person(client, SimpleNamespace(msg=None, who=who), None)
+            people.append(person_ref)
+        title = one_line(args.title)
+        if people:
+            return functions.messages.CreateChatRequest(users=people, title=args.title), f"Создана группа «{title}»"
+        kind_ = {"broadcast": True} if args.channel else {"megagroup": True}
+        return (functions.channels.CreateChannelRequest(title=args.title, about=args.about, **kind_),
+                f"{'Создан канал' if args.channel else 'Создана группа'} «{title}»")
+    rec = await resolve_chat(client, args.chat, strict=True)
+    if rec["type"] not in ("InputPeerChannel", "InputPeerChat"):
+        raise SystemExit(f"«{rec['title']}» — не группа и не канал. Ничего не сделано.")
+    big, where = is_channel(rec), f"«{rec['title']}» ({rec['peer_id']})"
+    if not big and action in ("ban", "unban", "promote", "demote", "join"):
+        raise SystemExit(f"{where} — обычная группа: {action} есть только в супергруппах и каналах. Ничего не сделано.")
+    if action == "title":
+        return (functions.channels.EditTitleRequest(input_channel(rec), args.title) if big
+                else functions.messages.EditChatTitleRequest(rec["id"], args.title)), f"Название изменено: {where} → «{one_line(args.title)}»"
+    if action == "about":
+        return functions.messages.EditChatAboutRequest(input_peer(rec), args.about), f"Описание изменено: {where}"
+    if action == "join":
+        return functions.channels.JoinChannelRequest(input_channel(rec)), f"Вы вступили: {where}"
+    if action == "leave":
+        if big:
+            return functions.channels.LeaveChannelRequest(input_channel(rec)), f"Вы вышли: {where}"
+        me = await client.get_me()
+        return functions.messages.DeleteChatUserRequest(rec["id"], types.InputUser(me.id, me.access_hash)), f"Вы вышли: {where}"
+    user, name = await find_person(client, args, rec)
+    if action == "add":
+        return (functions.channels.InviteToChannelRequest(input_channel(rec), [user]) if big
+                else functions.messages.AddChatUserRequest(rec["id"], user, fwd_limit=0)), f"Добавлен: {name} — {where}"
+    if action == "remove" and not big:
+        return functions.messages.DeleteChatUserRequest(rec["id"], user), f"Удалён: {name} — {where}"
+    if action in ("remove", "ban", "unban"):
+        rights = (types.ChatBannedRights(until_date=None) if action == "unban"
+                  else types.ChatBannedRights(until_date=None, view_messages=True) if action == "ban"
+                  else types.ChatBannedRights(until_date=datetime.now(UTC) + timedelta(seconds=REMOVE_SECONDS), view_messages=True))
+        done = {"remove": "Удалён", "ban": "Заблокирован", "unban": "Запреты сняты"}[action]
+        return functions.channels.EditBannedRequest(input_channel(rec), InputPeerUser(user.user_id, user.access_hash), rights), f"{done}: {name} — {where}"
+    rights = types.ChatAdminRights(**{ADMIN_RIGHTS[r]: True for r in (args.rights if action == "promote" else [])})
+    return functions.channels.EditAdminRequest(input_channel(rec), user, rights, rank=""), (
+        f"{'Назначен админом' if action == 'promote' else 'Снят с админов'}: {name} — {where}")
+
+
+async def cmd_group(args):
+    async with writing(args) as client:
+        with single_run():
+            request, done = await group_request(client, args)
+        result = await write_call(client, request)
+    missing = getattr(result, "missing_invitees", None) or []
+    if missing and args.action == "add":
+        raise SystemExit("Не добавлен: Telegram не разрешил (настройки приватности человека). Можно послать ему ссылку-приглашение вручную.")
+    chats = getattr(getattr(result, "updates", None), "chats", None) or getattr(result, "chats", None) or []
+    if args.action == "create" and chats:
+        done += f", id {utils.get_peer_id(chats[0])}"
+    print(done + (f". Не добавлены из-за настроек приватности: {len(missing)}" if missing else ""))
+
+
 async def cmd_moved(args):
     raise SystemExit(f"{args.cmd} делает пользователь в своём терминале и не через этот скрипт: "
                      f"/usr/local/opt/tg-readd/bin/tg-readd {args.cmd} (ключ сессии — только у процесса tg-read).")
@@ -5998,7 +7330,7 @@ def main():
         return v
 
     account_help = "какой аккаунт читать (имя из `accounts`); без флага — аккаунт по умолчанию"
-    p = argparse.ArgumentParser(description="Чтение своих чатов Telegram для Claude Code (только чтение).")
+    p = argparse.ArgumentParser(description="Чтение своих чатов Telegram для ассистента; запись — только если человек включил режим write или full.")
     p.add_argument("--account", type=account_name, help=account_help)
     # И после команды: tg_read.py history Чат --account work. SUPPRESS — иначе подкоманда затёрла бы флаг перед ней
     acc = argparse.ArgumentParser(add_help=False)
@@ -6039,10 +7371,13 @@ def main():
         if choose_files:  # у download вложения и видео скачиваются всегда
             s.add_argument("--files", action="store_true", help="скачать вложения: документы и фото (видео — с --video)")
             s.add_argument("--audio", action="store_true", help="скачать голосовые и аудиофайлы (одно — без документов и фото)")
+            s.add_argument("--voice-auto", action="store_true", help="есть Premium — как --voice, нет — как --voice-files")
+            s.add_argument("--voice-files", action="store_true", help="скачать голосовые и кружки, чтобы расшифровать их на этом "
+                                                                      "компьютере: tg_voice.py ВЫГРУЗКА (Premium не нужен)")
             s.add_argument("--video", action="store_true", help="с --files или --audio — и видео, и кружки")
         s.add_argument("--look", action="store_true", help="картинки для просмотра: фото (до 1280 px), кадр видео, "
                                                              "кружка и гифки, стикер и название набора" + ("" if choose_files else " — вместо самих файлов"))
-        s.add_argument("--files-dir", help="куда скачать, без --audio и --look включает --files (по умолчанию $TMPDIR/tg-read/files/…, "
+        s.add_argument("--files-dir", help="куда скачать, без --audio, --look и --voice-auto включает --files (по умолчанию $TMPDIR/tg-read/files/…, "
                                            "удаляется через 3 дня)")
         s.add_argument("--files-max", type=int, default=FILES_MAX, help=f"файлов максимум ({FILES_MAX})")
         mb = FILES_MB if choose_files else DOWNLOAD_MB
@@ -6172,7 +7507,124 @@ def main():
                                                     f"не больше {STORIES_MAX})")
     pf.add_argument("--gifts-max", type=int, help=f"сколько подарков (по умолчанию {GIFTS_DEFAULT}, не больше {GIFTS_MAX})")
     pf.add_argument("-o", "--out", help="файл (по умолчанию $TMPDIR/tg-read/…), «-» — в stdout")
-    args = p.parse_args()
+
+    pf.add_argument("--banned", action="store_true", help="группа или канал: исключённые и ограниченные (видят админы)")
+    pf.add_argument("--invite-link", action="store_true",
+                    help="группа или канал: показать адрес ссылки-приглашения (без флага — только что она есть и её условия)")
+
+    def out_arg(s):
+        s.add_argument("-o", "--out", help="файл (по умолчанию $TMPDIR/tg-read/…), «-» — в stdout")
+
+    def look_args(s):
+        s.add_argument("--look", action="store_true", help="скачать картинки для просмотра")
+        s.add_argument("--files-dir", help="с --look — куда скачать (по умолчанию $TMPDIR/tg-read/files/…, удаляется через 3 дня)")
+        s.add_argument("--files-max", type=int, default=FILES_MAX, help=f"картинок максимум ({FILES_MAX})")
+        s.add_argument("--files-mb", type=int, default=FILES_MB, help=f"мегабайт за запуск максимум ({FILES_MB})")
+
+    out_arg(sub.add_parser("drafts", help="черновики по чатам"))
+    s = sub.add_parser("scheduled", help="ваши отложенные сообщения в чате")
+    s.add_argument("chat")
+    out_arg(s)
+    s = sub.add_parser("contacts", help="контакты; номера не показываются — только «номер есть»")
+    s.add_argument("-q", "--query", help="часть имени или @ника")
+    s.add_argument("-n", "--limit", type=int, default=200)
+    s = sub.add_parser("blocked", help="кого вы заблокировали")
+    s.add_argument("-n", "--limit", type=int, default=200)
+    s = sub.add_parser("calls", help="журнал звонков в личных чатах и обычных группах")
+    s.add_argument("--missed", action="store_true", help="только пропущенные")
+    s.add_argument("-n", "--limit", type=int, default=50)
+    s = sub.add_parser("admin-log", help="недавние действия в группе или канале, где вы админ (48 часов)")
+    s.add_argument("chat")
+    s.add_argument("--type", nargs="+", action="extend", choices=LOG_TYPES, help="только эти виды действий")
+    s.add_argument("-n", "--limit", type=int, default=100)
+    out_arg(s)
+    s = sub.add_parser("stats", help="статистика канала или супергруппы, с --msg — поста")
+    s.add_argument("chat")
+    s.add_argument("--msg", type=int, help="пост #ID: его графики и открытые репосты")
+    s.add_argument("-n", "--limit", type=int, default=50, help="с --msg — репостов максимум (50)")
+    out_arg(s)
+    sub.add_parser("privacy", help="ваши настройки приватности")
+    s = sub.add_parser("folder-link", help="что за папка по ссылке t.me/addlist/… — без добавления")
+    s.add_argument("link")
+    s = sub.add_parser("quick-replies", help="быстрые ответы Telegram Business")
+    s.add_argument("name", nargs="?", help="название — показать все его сообщения")
+    out_arg(s)
+    s = sub.add_parser("stickers", help="установленные наборы стикеров; с НАБОР — его состав")
+    s.add_argument("set", nargs="?", help="короткое имя, название из списка или ссылка t.me/addstickers/…")
+    s.add_argument("-n", "--limit", type=int, default=200, help="сколько наборов показать (200)")
+    look_args(s)
+    s = sub.add_parser("stories", help="активные истории человека или канала, без отметки о просмотре")
+    s.add_argument("chat")
+    look_args(s)
+    out_arg(s)
+
+    def message_id(v):
+        if not v.isdecimal() or not 0 < int(v) < 2**31:
+            raise argparse.ArgumentTypeError("номер сообщения (#id из выгрузки), больше нуля")
+        return int(v)
+
+    sub.add_parser("access", help="режим доступа: read, write или full (меняет его только человек: tg-readd access)")
+    exact = "id, @ник, ссылка t.me или название целиком"
+    sn = sub.add_parser("send", help="режим write: отправить сообщение; текст — stdin или --text")
+    sn.add_argument("chat", help=exact)
+    sn.add_argument("--text")
+    sn.add_argument("--reply", type=message_id, help="ответить на сообщение #ID")
+    ed = sub.add_parser("edit", help="режим write: исправить своё сообщение; новый текст — stdin или --text")
+    ed.add_argument("chat", help=exact)
+    ed.add_argument("message", type=message_id)
+    ed.add_argument("--text")
+    re_ = sub.add_parser("react", help="режим write: поставить или снять свою реакцию")
+    re_.add_argument("chat", help=exact)
+    re_.add_argument("message", type=message_id)
+    re_.add_argument("emoji", nargs="?", help="обычный эмодзи")
+    re_.add_argument("--remove", action="store_true", help="снять свою реакцию")
+    mr = sub.add_parser("mark-read", help="режим write: отметить чат прочитанным")
+    mr.add_argument("chat", help=exact)
+    mr.add_argument("--up-to", type=message_id, help="только до сообщения #ID")
+    dr = sub.add_parser("draft", help="режим write: сохранить черновик (отправит человек); текст — stdin или --text")
+    dr.add_argument("chat", help=exact)
+    dr.add_argument("--text")
+    dl = sub.add_parser("delete", help=f"режим full: удалить сообщения у всех (до {DELETE_MAX} за раз); подтверждает человек")
+    dl.add_argument("chat", help=exact)
+    dl.add_argument("ids", type=message_id, nargs="+")
+    dl.add_argument("--for-me", action="store_true", help="только у себя (личные чаты и обычные группы)")
+    for name in ("pin", "unpin"):
+        s = sub.add_parser(name, help=f"режим full: {'закрепить' if name == 'pin' else 'открепить'} сообщение; подтверждает человек")
+        s.add_argument("chat", help=exact)
+        s.add_argument("message", type=message_id)
+        if name == "pin":
+            s.add_argument("--notify", action="store_true", help="с уведомлением участникам")
+    g = sub.add_parser("group", help="режим full: группы и каналы; каждое действие подтверждает человек")
+    gs = g.add_subparsers(dest="action", required=True)
+    for name in ("title", "about", "add", "remove", "ban", "unban", "promote", "demote", "join", "leave"):
+        s = gs.add_parser(name, parents=[acc])
+        s.add_argument("chat", help="@ник или ссылка t.me открытой группы" if name == "join" else exact)
+        if name in ("title", "about"):
+            s.add_argument(name)
+        elif name not in ("join", "leave"):
+            s.add_argument("who", nargs="?", help=exact)
+            s.add_argument("--msg", type=message_id, help="вместо КТО: автор сообщения #ID в этой группе")
+        if name == "promote":
+            s.add_argument("--rights", nargs="+", action="extend", choices=list(ADMIN_RIGHTS), required=True)
+    s = gs.add_parser("create", parents=[acc])
+    s.add_argument("title")
+    s.add_argument("--channel", action="store_true", help="канал, а не группа")
+    s.add_argument("--about", default="")
+    s.add_argument("--with", dest="with_", action="append", default=[], metavar="КТО", help=f"обычная группа сразу с этими людьми (до {PEOPLE_MAX})")
+    args, unknown = p.parse_known_args()
+    if any(a.startswith("--voice") for a in unknown):
+        p.error(f"{args.cmd}: голосовые здесь не расшифровываются. --voice-auto, --voice и --voice-files — у history, search, unread, mentions, "
+                "context, pinned, comments, saved и watch; у download запись скачивается и без них, дальше — tg_voice.py ВЫГРУЗКА")
+    if unknown:
+        p.error(f"unrecognized arguments: {' '.join(unknown)}")
+    if args.cmd == "react" and bool(args.emoji) == args.remove:
+        p.error("react: эмодзи или --remove — ровно одно из двух")
+    if args.cmd == "delete" and len(set(args.ids)) > DELETE_MAX:
+        p.error(f"за раз — не больше {DELETE_MAX} сообщений: человек должен увидеть в окне каждое")
+    if args.cmd == "group" and hasattr(args, "who") and (args.who is None) == (args.msg is None):
+        p.error("укажите КТО или --msg ID — ровно одно из двух")
+    if args.cmd == "group" and args.action == "create" and args.with_ and (args.channel or args.about or len(args.with_) > PEOPLE_MAX):
+        p.error(f"--with — до {PEOPLE_MAX} человек, без --channel и --about")
     if args.cmd == "profile":
         if not args.photos and (args.video or args.photos_max is not None):
             p.error("--video и --photos-max — вместе с --photos")
@@ -6188,8 +7640,8 @@ def main():
             p.error(f"--photos-max — от 1 до {PHOTOS_MAX}")
         if args.msg is not None and args.msg <= 0:
             p.error("--msg — номер сообщения (#id из выгрузки), больше нуля")
-        if args.members_max is not None and not (args.members or args.admins):
-            p.error("--members-max — вместе с --members или --admins")
+        if args.members_max is not None and not (args.members or args.admins or args.banned):
+            p.error("--members-max — вместе с --members, --admins или --banned")
         args.members_max = MEMBERS_DEFAULT if args.members_max is None else args.members_max
         if not 1 <= args.members_max <= MEMBERS_MAX:
             p.error(f"--members-max — от 1 до {MEMBERS_MAX}")
@@ -6204,8 +7656,16 @@ def main():
         p.error("--ext — вместе с --type file или --type audio")
     if args.cmd == "mentions" and not args.chat and (args.days is not None or args.since or args.until):
         p.error("--days, --since и --until — вместе с чатом: без него показывается всё непрочитанное")
-    if args.cmd == "who" and args.msg <= 0:
+    if args.cmd in ("who", "stats") and args.msg is not None and args.msg <= 0:
         p.error("--msg — номер сообщения (#id из выгрузки), больше нуля")
+    if args.cmd in ("stickers", "stories") and args.files_dir and not args.look:
+        p.error("--files-dir — вместе с --look")
+    if args.cmd == "stickers" and args.look and not args.set:
+        p.error("--look — вместе с названием набора")
+    if args.cmd in NEW_READS and getattr(args, "limit", 1) <= 0:
+        p.error("-n — больше нуля")
+    if getattr(args, "voice_auto", False) and (args.voice or args.voice_files):
+        p.error("--voice-auto сам выбирает между --voice и --voice-files — оставьте что-то одно")
     if getattr(args, "files_max", 1) <= 0 or getattr(args, "files_mb", 1) <= 0:
         p.error("--files-max и --files-mb должны быть больше нуля")
 
@@ -6218,11 +7678,15 @@ def main():
     try:
         # Офлайн-командам блокировка не нужна: они Telegram не трогают, и verify не ждёт чужой выгрузки
         # watch берёт блокировку сам и только на время прохода: часами держать её нельзя — встанут остальные команды
-        lock = contextlib.nullcontext() if args.cmd in OFFLINE or args.cmd == "watch" else single_run()
-        with lock, contextlib.nullcontext() if args.cmd in OFFLINE else activity(args.cmd):
-            asyncio.run(globals()[f"cmd_{args.cmd}"](args))
+        # Пишущие команды — так же: ответа человека на окно ждут без блокировки (writing)
+        quick = args.cmd in OFFLINE or args.cmd == "access"
+        alone = not (quick or args.cmd in ("watch", "group") or args.cmd in WRITE_COMMANDS)
+        with single_run() if alone else contextlib.nullcontext(), contextlib.nullcontext() if quick else activity(args.cmd):
+            asyncio.run(globals()[f"cmd_{args.cmd.replace('-', '_')}"](args))
     except ReadOnlyViolation as e:
-        raise SystemExit(f"Остановлено защитой «только чтение»: {e}") from None
+        # Клиент обновляется сразу, а процесс — установкой человека: новую команду старый процесс отклоняет
+        hint = f". Скорее всего, {OLD_DAEMON}" if args.cmd in NEW_READS else ""
+        raise SystemExit(f"Остановлено защитой «только чтение»: {e}{hint}") from None
     except UnknownAccount as e:
         print(f"tg-read: {e}. Список — tg_read.py accounts; добавить аккаунт — tg-readd login --account ИМЯ "
               "(в терминале пользователя).", file=sys.stderr)

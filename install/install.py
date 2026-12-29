@@ -98,7 +98,8 @@ MANIFEST = "install/SHA256SUMS"
 # файлы коммита, которые использует root; каждый сверяется с sha256 из SHA256SUMS
 PYTHON_MODULE_FILES = ("install/install.py", "install/fetch_deps.py", "install/python-standalone.txt",
                        "install/local.tg-read.daemon.plist.in", "install/acl-test.sh", "keyguard/tg-keyguard.c",
-                       "keyguard/acl-probe.c", "tg_readd.py", "tg_readd.py.lock", "install/update_check.py",
+                       "keyguard/acl-probe.c", "keyguard/tg-confirm.m", "install/local.tg-read.confirm.policy",
+                       "tg_readd.py", "tg_access.py", "tg_readd.py.lock", "install/update_check.py",
                        "tg_readd_linux.py", "install/install_linux.py", "install/tg-readd.service.in", "install/tg-readd.socket.in")
 ENTITLEMENTS = """<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -284,6 +285,9 @@ def import_objects(repo, dest):
 def verify_manifest(src, sums):
     """SHA256SUMS коммита сверяется с SUMS от ревьюера, каждый нужный файл — с записью в нём. Ни одного байта из коммита, не
     подтверждённого хешем, не используется."""
+    for rel in (MANIFEST, *PYTHON_MODULE_FILES):
+        if not os.path.lexists(src + "/" + rel):
+            die(f"в коммите нет {rel}: этот коммит старше установщика; ставьте его полным блоком установки (make_sums.py --command)")
     path = src + "/" + MANIFEST
     st = os.lstat(path)
     if not stat.S_ISREG(st.st_mode):
@@ -406,7 +410,8 @@ def terminal_profiles(root_dir):
             "tg-read-setup.terminal": terminal_profile("tg-read: первый вход", f"{tool} setup"),
             "tg-read-login.terminal": terminal_profile("tg-read: вход", f"{tool} login --qr"),
             "tg-read-reset.terminal": terminal_profile("tg-read: запуск после сбоев", f"{tool} reset"),
-            "tg-read-restart.terminal": terminal_profile("tg-read: перезапуск", f"{tool} activate")}
+            "tg-read-restart.terminal": terminal_profile("tg-read: перезапуск", f"{tool} activate"),
+            "tg-read-access.terminal": terminal_profile("tg-read: режим доступа", f"{tool} access")}
 
 
 def terminal_profile(title, command):
@@ -731,6 +736,29 @@ def settle_python(tree, url):
     return py, lib
 
 
+def keep_access(root_dir, tree):
+    """Режим доступа (tg-readd access) переживает обновление: папка установки заменяется целиком, поэтому файл переносится в новую.
+    Берётся только обычный файл root с известным словом; иначе файла не будет, а это «только чтение»."""
+    try:
+        for path, folder in ((root_dir, True), (root_dir + "/etc", True)):
+            _check_stat(os.lstat(path), path, folder)
+        fd = os.open(root_dir + "/etc/access", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            _check_stat(os.fstat(fd), "access", False)
+            word = os.read(fd, 64) if stat.S_ISREG(os.fstat(fd).st_mode) else b""
+            written = os.fstat(fd).st_mtime_ns
+        finally:
+            os.close(fd)
+    except (OSError, Stop):
+        return ""
+    if word not in (b"read\n", b"write\n", b"full\n"):
+        return ""
+    with open(tree + "/etc/access", "wb") as f:
+        f.write(word)
+    os.utime(tree + "/etc/access", ns=(written, written))  # обновление — не новая запись режима: пропажа счётчиков остаётся пропажей (mode_fresh)
+    return word.decode().strip()
+
+
 def _install_in(mode, sha, sums, repo, test, user, uhome, work, opt_dir, plist_dir, root_dir, plist_path, latest=False, pam_dir=PAM_DIR):
     print("== 1/6. Копия репозитория и коммит " + sha)
     if latest:
@@ -810,7 +838,7 @@ def _install_in(mode, sha, sums, repo, test, user, uhome, work, opt_dir, plist_d
     ents = subprocess.run([CODESIGN, "-d", "--entitlements", "-", py], env=ENV, capture_output=True, text=True)
     if "get-task-allow" in ents.stdout + ents.stderr:
         die("get-task-allow в подписи Python")
-    for d in ("lib", "libexec", "bin"):
+    for d in ("lib", "libexec", "bin", "etc"):
         os.mkdir(work + "/tree/" + d, 0o755)
     # скрипты, которые пользователь запускает после установки, — отсюда (root), а не из рабочей копии
     shutil.copyfile(work + "/src/install/install.py", work + "/tree/lib/install.py")
@@ -837,6 +865,11 @@ def _install_in(mode, sha, sums, repo, test, user, uhome, work, opt_dir, plist_d
          work + "/src/keyguard/tg-keyguard.c"])
     run([CODESIGN, "--force", "-s", "-", "-o", "runtime", "-i", "local.tg-read.keyguard", keyguard], stderr=subprocess.DEVNULL)
 
+    window = work + "/tree/libexec/tg-confirm"  # окно «подтвердите действие»: ключа не видит
+    run([CLANG, "-O2", "-Wall", "-fobjc-arc", "-framework", "Foundation", "-framework", "LocalAuthentication", "-o", window,
+         work + "/src/keyguard/tg-confirm.m"])
+    run([CODESIGN, "--force", "-s", "-", "-o", "runtime", "-i", "local.tg-read.confirm", window], stderr=subprocess.DEVNULL)
+
     def cdhash(path):
         r = subprocess.run([CODESIGN, "-d", "-vvv", path], env=ENV, capture_output=True, text=True)
         m = re.search(r"^CDHash=([0-9a-f]+)$", r.stderr, re.M)
@@ -844,7 +877,8 @@ def _install_in(mode, sha, sums, repo, test, user, uhome, work, opt_dir, plist_d
 
     new_cd = cdhash(keyguard)
     old_cd = cdhash(root_dir + "/libexec/tg-keyguard") if os.path.exists(root_dir + "/libexec/tg-keyguard") else ""
-    shutil.copyfile(work + "/src/tg_readd.py", work + "/tree/lib/tg_readd.py")
+    for name in ("tg_readd.py", "tg_access.py"):
+        shutil.copyfile(f"{work}/src/{name}", f"{work}/tree/lib/{name}")
     # дата выпуска Python (из URL закреплённого архива) и коммит — для напоминания об обновлении в status
     rel = re.search(r"/download/(\d{8})/", url)
     # Touch ID для sudo: вопрос — здесь, пока идёт установка; итог пишется в build-info.json (журнал установки) и в вывод
@@ -872,6 +906,9 @@ def _install_in(mode, sha, sums, repo, test, user, uhome, work, opt_dir, plist_d
         stdout=subprocess.DEVNULL)
 
     print("== 5/6. Установка в " + root_dir)
+    kept = keep_access(root_dir, work + "/tree")
+    if kept:
+        print(f"   Режим доступа прежний: {kept}")
     finalize_tree(work + "/tree", chown=not test)
     was_loaded = False
     if not test:
@@ -899,9 +936,9 @@ def _install_in(mode, sha, sums, repo, test, user, uhome, work, opt_dir, plist_d
     place_plist(plistfd, CHECK_LABEL + ".plist", work + "/" + CHECK_LABEL + ".plist", test)
     for fd in (optfd, plistfd, workfd):
         os.close(fd)
-    verify = subprocess.run([CODESIGN, "--verify", "--strict", root_dir + "/libexec/tg-keyguard"], env=ENV, capture_output=True)
-    if verify.returncode != 0:
-        die("подпись хранителя не проходит проверку")
+    for name, what in (("tg-keyguard", "хранителя"), ("tg-confirm", "окна подтверждения")):
+        if subprocess.run([CODESIGN, "--verify", "--strict", f"{root_dir}/libexec/{name}"], env=ENV, capture_output=True).returncode != 0:
+            die(f"подпись {what} не проходит проверку")
 
     print("== 6/6. Готово")
     print(f"   Установлено из коммита {sha}. CDHash хранителя: {new_cd}")

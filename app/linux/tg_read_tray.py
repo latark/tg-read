@@ -52,7 +52,18 @@ ACTIONS = {
     "chats": ("Смотрит список чатов", "Список чатов"), "folders": ("Смотрит папки", "Папки"), "topics": ("Смотрит темы", "Темы"),
     "saved": ("Читает Избранное", "Избранное"), "status": ("Проверяет связь", "Проверка связи"),
     "accounts": ("Смотрит аккаунты", "Аккаунты"),
+    "drafts": ("Смотрит черновики", "Черновики"), "scheduled": ("Смотрит отложенные", "Отложенные"),
+    "contacts": ("Смотрит контакты", "Контакты"), "blocked": ("Смотрит заблокированных", "Заблокированные"),
+    "calls": ("Смотрит звонки", "Звонки"), "admin-log": ("Смотрит журнал админов", "Журнал админов"),
+    "stats": ("Смотрит статистику", "Статистика"), "privacy": ("Смотрит приватность", "Приватность"),
+    "folder-link": ("Смотрит папку по ссылке", "Папка по ссылке"), "quick-replies": ("Смотрит быстрые ответы", "Быстрые ответы"),
+    "stickers": ("Смотрит стикеры", "Стикеры"), "stories": ("Смотрит истории", "Истории"),
+    "send": ("Отправляет сообщение", "Отправка"), "edit": ("Правит сообщение", "Правка"), "react": ("Ставит реакцию", "Реакция"),
+    "mark-read": ("Отмечает прочитанным", "Отметка «прочитано»"), "draft": ("Сохраняет черновик", "Черновик"),
+    "delete": ("Удаляет сообщения", "Удаление"), "pin": ("Закрепляет сообщение", "Закрепление"),
+    "unpin": ("Открепляет сообщение", "Открепление"), "group": ("Меняет группу", "Изменение группы"),
 }
+ACCESS = {"read": "только чтение", "write": "чтение и сообщения", "full": "полный доступ"}
 
 
 def read_json(path):
@@ -90,7 +101,21 @@ def ask_status(path=SOCKET, timeout=3):
 
 
 def probe(ask=ask_status):
-    """(состояние, подробность): подробность — имена аккаунтов для needs_login, время начала для offline."""
+    """(состояние, подробность, режим): подробность — имена аккаунтов для needs_login, время начала для offline; режим — None, если
+    служба не ответила."""
+    status = None
+
+    def remember():
+        nonlocal status
+        status = ask()
+        return status
+
+    state, extra = observe(remember)
+    mode = status.get("access") if status else None
+    return state, extra, None if status is None else mode if mode in ACCESS else "read"
+
+
+def observe(ask):
     if not os.path.exists(UNIT):
         return "not_installed", None
     state = read_json(STATE)
@@ -153,7 +178,7 @@ def age(t, now=None):
     return f"{s // 60} мин" if s < 3600 else f"{s // 3600} ч" if s < 86400 else f"{s // 86400} дн"
 
 
-def title(state, extra):
+def title(state, extra, _mode=None):
     if state == "needs_login" and extra and len(extra) > 1:
         return f"{TITLES[state]}: {', '.join(extra)}"
     if state == "offline" and extra:
@@ -231,7 +256,7 @@ class Tray:
         self.app = indicator.Indicator.new("tg-read", self.picture("idle"), indicator.IndicatorCategory.APPLICATION_STATUS)
         self.app.set_title("TG-Read")
         self.app.set_status(indicator.IndicatorStatus.ACTIVE)
-        self.show(("connecting", None), [], [])
+        self.show(("connecting", None, None), [], [])
         threading.Thread(target=self.watch, daemon=True).start()
 
     @staticmethod
@@ -246,7 +271,7 @@ class Tray:
     def show(self, state, now, recent):
         """Меню пересобирается, только когда изменились слова: открытое меню от замены закрылось бы."""
         rows = [title(*state), self.notice, *(phrase(r, 0) for r in now), *(phrase(r, 1) for r in recent[:8])]
-        shown = (rows, self.starting, state[0])
+        shown = (rows, self.starting, state[0], state[2])
         if shown == self.shown:
             return
         self.shown = shown
@@ -279,6 +304,8 @@ class Tray:
         if not recent:
             add("Чтений ещё не было", to=past)
         add("Недавно", lambda: None).set_submenu(past)
+        if state[2]:
+            add(f"Доступ: {ACCESS[state[2]]}. Изменить…", lambda: self.terminal(["access"]))
         add("Подключить ассистента…", self.connect)
         menu.append(gtk.SeparatorMenuItem())
         add("Выйти", gtk.main_quit)

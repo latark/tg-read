@@ -7,7 +7,8 @@
 Модель доверия — как у «--latest» в install.py, и функции оттуда же: root сам берёт у GitHub по HTTPS коммит последнего выпуска и install/SHA256SUMS,
 показывает коммит и ждёт «y»; каждый файл коммита, архив Python и пакеты сверяются с хешами; обновление — только потомок
 установленного коммита. Файлы пользователя root не читает. Что ставится: /usr/local/opt/tg-readd (код и свой Python),
-/etc/systemd/system/tg-readd.{socket,service}, /etc/tg-read (ключ и uid владельца), системный пользователь tg-read.
+/etc/systemd/system/tg-readd.{socket,service}, /etc/tg-read (ключ, uid владельца, режим доступа), системный
+пользователь tg-read, /usr/share/polkit-1/actions/local.tg-read.confirm.policy (окно подтверждения действий).
 """
 import sys
 
@@ -31,6 +32,7 @@ import types
 INSTALLER = "https://github.com/latark/tg-read/releases/latest/download/install.py"
 OPT, ROOT = "/usr/local/opt", "/usr/local/opt/tg-readd"
 UNIT_DIR, ETC = "/etc/systemd/system", "/etc/tg-read"
+POLICY_DIR, POLICY = "/usr/share/polkit-1/actions", "local.tg-read.confirm.policy"
 UNITS = ("tg-readd.socket", "tg-readd.service")
 DATA_DIRS = ("/var/lib/tg-read", "/var/log/tg-read")
 SERVICE_USER = "tg-read"
@@ -140,8 +142,8 @@ def install(user):
     os.mkdir(work, 0o700)
     try:
         sha, sums = c.resolve_latest(user, False)
-        units = build(work, user, sha, sums)
-        place(work, user, units)
+        units, policy = build(work, user, sha, sums)
+        place(work, user, units, policy)
     finally:
         shutil.rmtree(work, ignore_errors=True)
     print(f"== Готово: служба tg-read из коммита {sha[:12]}")
@@ -186,7 +188,7 @@ def build(work, user, sha, sums):
 
     for sub in ("lib", "bin"):
         os.mkdir(f"{tree}/{sub}", 0o755)
-    for rel in ("tg_readd.py", "tg_readd_linux.py", "install/install.py", "install/install_linux.py"):
+    for rel in ("tg_readd.py", "tg_access.py", "tg_readd_linux.py", "install/install.py", "install/install_linux.py"):
         shutil.copyfile(f"{work}/src/{rel}", f"{tree}/lib/{os.path.basename(rel)}")
     release = re.search(r"/download/(\d{8})/", url)
     with open(tree + "/lib/build-info.json", "w", encoding="utf-8") as f:
@@ -203,10 +205,35 @@ def build(work, user, sha, sums):
         with open(f"{work}/src/install/{name}.in", encoding="utf-8") as f:
             units[name] = (f.read().replace("@INSTALL_ROOT@", ROOT).replace("@OWNER_UID@", str(user.pw_uid))
                            .replace("@OWNER_GID@", str(user.pw_gid)))
-    return units
+    with open(f"{work}/src/install/{POLICY}", "rb") as f:
+        policy = f.read()
+    return units, policy
 
 
-def place(work, user, units):
+def read_policy():
+    try:
+        with open(f"{POLICY_DIR}/{POLICY}", "rb") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def place_policy(data):
+    """Действие polkit на место; None — убрать. Нет polkit или /usr только для чтения — не ошибка установки: чтение работает, а
+    действия, которым нужно окно, служба отклонит. → получилось ли."""
+    try:
+        if data is None:
+            if os.path.lexists(f"{POLICY_DIR}/{POLICY}"):
+                os.unlink(f"{POLICY_DIR}/{POLICY}")
+        else:
+            os.close(c.open_trusted_dir(POLICY_DIR))
+            write_new(POLICY_DIR, POLICY, data, 0o644)
+        return True
+    except (OSError, c.Stop):
+        return False
+
+
+def place(work, user, units, policy):
     print("== 3/4. Пользователь службы и ключ")
     try:
         pwd.getpwnam(SERVICE_USER)
@@ -222,7 +249,7 @@ def place(work, user, units):
 
     print("== 4/4. Служба")
     old, had = f"{work}/old", os.path.lexists(ROOT)
-    old_units = {}
+    old_units, old_policy = {}, read_policy()
     for name in UNITS:
         if os.path.lexists(f"{UNIT_DIR}/{name}"):
             with open(f"{UNIT_DIR}/{name}", encoding="utf-8") as f:
@@ -232,9 +259,12 @@ def place(work, user, units):
         if had:
             os.rename(ROOT, old)
         os.rename(work + "/tree", ROOT)
+        if not place_policy(policy):
+            print("   polkit не найден: действия, которые подтверждает человек (режимы write и full), работать не будут")
         start(units)
     except BaseException:
         signal.signal(signal.SIGINT, signal.SIG_IGN)  # второй Ctrl+C оборвал бы возврат, и прежняя версия пропала бы
+        place_policy(old_policy)
         if had:
             print("   Новая версия не запустилась, возвращаю прежнюю")
             systemctl("stop", *UNITS, check=False)
@@ -276,6 +306,7 @@ def uninstall():
     for name in UNITS:
         if os.path.lexists(f"{UNIT_DIR}/{name}"):
             os.unlink(f"{UNIT_DIR}/{name}")
+    place_policy(None)
     systemctl("daemon-reload")
     for folder in (ROOT, ETC, *DATA_DIRS):
         if os.path.lexists(folder):

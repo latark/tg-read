@@ -59,6 +59,18 @@ private func status(_ json: String) throws -> ServiceStatus {
     #expect(Service.health(try status(one)) == .needsLogin(["work"]))
 }
 
+@Test func accessMode() throws {
+    #expect(try status(#"{"started":1,"access":"write"}"#).access == "write")
+    #expect(try status(#"{"started":1}"#).access == nil)
+    #expect(Words.access(nil).title == "Только чтение")
+    #expect(Words.access("admin").title == "Только чтение")
+    #expect(Words.access("write").title == "Чтение и сообщения")
+    #expect(Words.access("full").title == "Полный доступ")
+    #expect(Words.missing("access", access: "read").contains("ещё раз"))
+    #expect(Words.missing("access", access: nil).contains("новая версия"))
+    #expect(Words.missing("login", access: "read").contains("новая версия"))
+}
+
 @Test func realSocket() async throws {
     let path = "/tmp/tgk-\(UUID().uuidString.prefix(8)).sock"
     let server = Process()

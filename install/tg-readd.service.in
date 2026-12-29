@@ -1,6 +1,6 @@
-# Служба tg-read: только чтение Telegram. Ставит install/install_linux.py. Ключ сессии передаёт systemd (LoadCredential).
+# Служба tg-read: доступ к Telegram в режиме из /etc/tg-read/access. Ставит install/install_linux.py. Ключ сессии передаёт systemd (LoadCredential).
 [Unit]
-Description=tg-read: чтение Telegram
+Description=tg-read: доступ к Telegram
 Requires=tg-readd.socket
 Wants=network-online.target
 After=tg-readd.socket network-online.target
@@ -26,7 +26,7 @@ ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
-ProtectProc=invisible
+# ProtectProc=invisible нельзя: служба называет polkit процесс клиента и время его старта (/proc/PID/stat)
 ProtectClock=yes
 ProtectControlGroups=yes
 ProtectHostname=yes
