@@ -181,12 +181,12 @@ public enum Words {
         r.chat.isEmpty ? what : "\(what): «\(r.chat)»"
     }
 
-    public static func details(_ r: Reading, now: Date = Date()) -> String {
+    public static func details(_ r: Reading, now: Date = Date(), _ calendar: Calendar = .current) -> String {
         // Прежние версии tg-read не узнавали ассистента: без имени программы там неизвестно, кто запускал
         var parts = !r.by.isEmpty ? [r.by] : r.why == nil ? [] : ["запуск из терминала"]
         if let ended = r.ended {
             if r.times > 1 { parts.append("подряд: \(r.times)") }
-            parts.append(ago(ended, now: now))
+            parts.append(when(ended, now: now, calendar))
             if r.ok == false { parts.append("не удалось") }
         } else {
             parts.append("идёт \(age(r.started, now: now))")
@@ -225,6 +225,37 @@ public enum Words {
             out.append(("Папка", inHome ? "~" + r.folder.dropFirst(home.count) : r.folder))
         }
         return out
+    }
+
+    public static let overview = "Обзор"
+    public static let history = "История"
+    public static let historyEmpty = "Чтений не было."
+    public static let historyMore = "Показать ещё"
+    public static let historyNote = "Чтения за последние 7 дней. Список хранится только на этом Mac."
+
+    /// Заголовок дня в «Истории».
+    public static func day(_ day: Date, now: Date = Date(), _ calendar: Calendar = .current) -> String {
+        if calendar.isDate(day, inSameDayAs: now) { return "Сегодня" }
+        if let yesterday = calendar.date(byAdding: .day, value: -1, to: now),
+            calendar.isDate(day, inSameDayAs: yesterday)
+        {
+            return "Вчера"
+        }
+        return format(day, "d MMMM", calendar)
+    }
+
+    /// Сегодня — сколько прошло, раньше — часы: день уже стоит в заголовке.
+    static func when(_ t: Double, now: Date, _ calendar: Calendar) -> String {
+        let date = Date(timeIntervalSince1970: min(max(0, t), 1e11))
+        return calendar.isDate(date, inSameDayAs: now) ? ago(t, now: now) : format(date, "HH:mm", calendar)
+    }
+
+    private static func format(_ date: Date, _ pattern: String, _ calendar: Calendar) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "ru_RU")
+        f.timeZone = calendar.timeZone
+        f.dateFormat = pattern
+        return f.string(from: date)
     }
 
     static func length(_ seconds: Double) -> String {

@@ -557,7 +557,9 @@ for name, data in {"1.json": {"cmd": "history", "started": 5, "pid": os.getpid()
                        {"cmd": "search", "started": 0, "ended": 30, "ok": False, "why": ""}, {"cmd": "search", "started": 1, "ended": 40, "ok": False, "why": ""},
                        {"cmd": 1}, {"cmd": "status", "started": 1, "ended": 2, "ok": True}, {"cmd": "новая", "started": 2, "ended": 9}]}}.items():
     Path(folder, name).write_text(json.dumps(data))
-now, recent = tray.readings(folder)
+now, recent = tray.readings(folder, 100)
+check("значок: чтения старше 7 дней не показаны", tray.readings(folder, 7 * 86400 + 20)[1] == recent[1:] and tray.readings(folder)[1] == [])
+check("значок: чтения из будущего не показаны", tray.readings(folder, 20 - 86400)[1] == recent[:1])
 check("значок: идёт только живое чтение, недавние — новые сверху, мусор пропущен", [r["started"] for r in now] == [5] and [r["cmd"] for r in recent] == ["новая", "search"])
 check("значок: фразы", tray.phrase(now[0], 0) == "Читает: «Чат» · Codex" and tray.phrase(recent[1], 1, 100) == "Поиск сообщений · запуск из терминала · подряд: 2 · 1 мин назад · не удалось"
       and tray.phrase({**now[0], "why": "Сверяю время встречи"}, 0) == "Читает: «Чат» · Сверяю время встречи · Codex"

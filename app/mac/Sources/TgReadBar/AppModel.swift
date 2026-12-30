@@ -18,6 +18,10 @@ final class AppModel {
     var viewed: AccessMode?
     var accessNotice: String?
     var accountNotice: String?
+    var tab = Tab.overview
+    /// Сколько строк «Истории» показано: тысяча сразу открывалась бы секунды.
+    var shown = page
+    static let page = 100
     /// Чтение с открытыми подробностями и то, чью команду скопировали.
     var opened: Reading.ID?
     var copied: Reading.ID?
@@ -219,6 +223,8 @@ final class AppModel {
         }
         NSWorkspace.shared.open(file)
     }
+
+    enum Tab { case overview, history }
 
     enum Step: String { case setup, login, reset, restart }
 

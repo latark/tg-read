@@ -648,6 +648,17 @@ check("activity: через сервер — без папки и чата", (_r
 _, _r = recorded("--why", "ц" * 500, *_read)
 check("activity: без меток ассистента программы нет, длинная цель обрезана", _r["by"] == "" and 0 < len(_r["why"]) <= tg.WHY_MAX)
 os.chdir(_was)
+_now = time.time()
+_list = [{"cmd": "history", "ended": _now - 8 * 86400}, {"cmd": "search", "ended": _now - 6 * 86400}, {"cmd": "x"}, 5,
+         {"cmd": "chats", "ended": _now + 2 * 86400}, {"cmd": "chats", "ended": float("inf")}, {"cmd": "chats", "ended": float("nan")}]
+Path(folder, "recent.json").write_text(json.dumps({"recent": _list}))
+recorded(*_read)
+_kept = json.loads(Path(folder, "recent.json").read_text())["recent"]
+check("activity: старше 7 дней, из будущего и мусор удалены", [r["cmd"] for r in _kept] == ["search", _read[0]])
+Path(folder, "recent.json").write_text(json.dumps({"recent": [_list[1]] * (tg.ACTIVITY_KEEP + 5)}))
+recorded(*_read)
+_kept = json.loads(Path(folder, "recent.json").read_text())["recent"]
+check("activity: записей не больше предела, новая — последняя", len(_kept) == tg.ACTIVITY_KEEP and _kept[-1]["cmd"] == _read[0])
 _before = Path(folder, "recent.json").read_text()
 code, _ = recorded("accounts")
 check("activity: удачная проверка в список не попадает", code == 0 and Path(folder, "recent.json").read_text() == _before)

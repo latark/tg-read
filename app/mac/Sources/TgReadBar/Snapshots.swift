@@ -42,7 +42,16 @@
             let old =
                 #"{"started":1,"online":true,"accounts":[{"name":"main","account":"Анна"},{"name":"work","account":"Анна"}]}"#
             let status = service("read")
+            let many = (0..<1000).map { i in
+                Reading(
+                    pid: Int32(i), cmd: "history", chat: "Чат \(i)", by: "Codex", started: t - Double(i) * 600,
+                    ended: t - Double(i) * 600, ok: true)
+            }
+            let ready = Snapshot(health: .ready, status: status)
             let scenes: [(String, Snapshot, Activity)] = [
+                ("history", ready, Activity(now: [reading], recent: recent)),
+                ("history-empty", ready, Activity()),
+                ("history-many", ready, Activity(recent: many)),
                 ("ready", Snapshot(health: .ready, status: status), Activity(now: [reading], recent: recent)),
                 ("look-write", Snapshot(health: .ready, status: status, chosen: "work"), Activity(recent: recent)),
                 ("look-full", Snapshot(health: .ready, status: status, chosen: "gone"), Activity(recent: recent)),
@@ -76,15 +85,17 @@
             model.justConnected = [.claude]
             for dark in [false, true] {
                 app.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-                for (name, snapshot, activity) in scenes where !dark || ["ready", "write", "full"].contains(name) {
+                for (name, snapshot, activity) in scenes
+                where !dark || ["ready", "write", "full", "history"].contains(name) {
                     (model.snapshot, model.activity) = (snapshot, activity)
                     model.models =
                         name == "first"
                         ? noGemini + [Model(id: .antigravity, state: .missing), Model(id: .kimi, state: .missing)]
                         : models
                     model.updateReady = name == "offline"
-                    model.opened = ["ready", "write"].contains(name) ? recent[0].id : nil
-                    model.copied = name == "write" ? recent[0].id : nil
+                    model.tab = name.hasPrefix("history") ? .history : .overview
+                    model.opened = name == "history" ? recent[0].id : nil
+                    model.copied = name == "history" && dark ? recent[0].id : nil
                     model.viewed = name == "look-write" ? .write : name == "look-full" ? .full : nil
                     model.changing = name == "restarting" || (name == "full" && !dark) ? .full : nil
                     model.accessNotice = name == "write" && !dark ? Words.accessFailed : nil
@@ -92,14 +103,16 @@
                     let window = NSWindow(contentRect: size, styleMask: [.titled], backing: .buffered, defer: false)
                     let host = NSHostingView(
                         rootView: MainWindow(model: model).background(Color(nsColor: .windowBackgroundColor)))
+                    window.appearance = app.appearance
                     window.contentView = host
+                    let begun = Date()
                     window.orderFrontRegardless()
                     RunLoop.main.run(until: Date().addingTimeInterval(0.8))
                     guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { continue }
                     host.cacheDisplay(in: host.bounds, to: rep)
                     let file = dir.appending(path: "\(name)\(dark ? "-dark" : "").png")
                     try? rep.representation(using: .png, properties: [:])?.write(to: file)
-                    print(file.path)
+                    print(file.path, String(format: "%.2f", -begun.timeIntervalSinceNow))
                     window.close()
                 }
             }

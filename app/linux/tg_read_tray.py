@@ -146,7 +146,7 @@ def health(s):
     return "offline", s.get("offline_since")
 
 
-def readings(folder=None):
+def readings(folder=None, at=None):
     """Чтения из папки activity: (идущие, недавние — сначала новые)."""
     folder = folder or os.path.join(CACHE, "activity")
     good = lambda r: isinstance(r, dict) and isinstance(r.get("cmd"), str) and isinstance(r.get("started"), (int, float))  # noqa: E731
@@ -162,6 +162,9 @@ def readings(folder=None):
                 now.append(r)
     recent = read_json(os.path.join(folder, "recent.json")).get("recent")
     recent = [r for r in recent if good(r) and not (r["cmd"] in ("status", "accounts") and r.get("ok") is True)] if isinstance(recent, list) else []
+    at = at or time.time()
+    fresh = lambda t: not isinstance(t, (int, float)) or at - 7 * 86400 < t <= at + 86400  # noqa: E731 — позже — часы переводили
+    recent = [r for r in recent if fresh(r.get("ended"))]
     return sorted(now, key=lambda r: r["started"]), folded(recent[::-1])
 
 
@@ -317,7 +320,7 @@ class Tray:
         for r in recent[:8]:
             add(phrase(r, 1), to=past)
         if not recent:
-            add("Чтений ещё не было", to=past)
+            add("Чтений не было", to=past)
         add("Недавно", lambda: None).set_submenu(past)
         if state[2]:
             add(f"Доступ: {ACCESS[state[2]]}. Изменить…", lambda: self.terminal(["access"]))

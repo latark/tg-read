@@ -5,13 +5,31 @@ struct MainWindow: View {
     let model: AppModel
 
     var body: some View {
+        VStack(spacing: 0) {
+            Picker("Вкладка", selection: Binding(get: { model.tab }, set: { model.tab = $0 })) {
+                Text(Words.overview).tag(AppModel.Tab.overview)
+                Text(Words.history).tag(AppModel.Tab.history)
+            }
+            .pickerStyle(.segmented).labelsHidden().fixedSize()
+            .padding(.vertical, 12)
+            switch model.tab {
+            case .overview: overview
+            case .history: history
+            }
+        }
+        .frame(minWidth: 480, minHeight: 420)
+        .task { await model.loadModels() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            Task { await model.loadModels() }  // могли поставить программу или убрать мешавший файл
+        }
+    }
+
+    private var overview: some View {
         Form {
             state
-            if !model.activity.now.isEmpty { now }
             if let accounts = model.snapshot.status?.accounts, !accounts.isEmpty { section(accounts) }
             if model.snapshot.status != nil || model.changing != nil { access }
             models
-            recent
             Section {
                 Toggle(
                     "Открывать при входе в систему",
@@ -19,11 +37,35 @@ struct MainWindow: View {
             }
         }
         .formStyle(.grouped)
-        .frame(minWidth: 480, minHeight: 420)
-        .task { await model.loadModels() }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            Task { await model.loadModels() }  // могли поставить программу или убрать мешавший файл
+    }
+
+    /// Раз в минуту — ради «5 мин назад» и смены дня. Время передаётся строкам значением: иначе SwiftUI считает их прежними и не обновляет.
+    private var history: some View {
+        TimelineView(.everyMinute) { _ in
+            let time = Date()
+            Form {
+                if !model.activity.now.isEmpty { now(time) }
+                ForEach(model.activity.byDay(first: model.shown)) { day in
+                    Section(Words.day(day.id, now: time)) { ForEach(day.readings) { row($0, time) } }
+                }
+                Section {
+                    if model.activity.recent.isEmpty { Text(Words.historyEmpty).foregroundStyle(.secondary) }
+                    if model.activity.recent.count > model.shown {
+                        Button(Words.historyMore) { model.shown += AppModel.page }
+                    }
+                } footer: {
+                    Note(Words.historyNote)
+                }
+            }
+            .formStyle(.grouped)
         }
+        .onDisappear { model.shown = AppModel.page }
+    }
+
+    private func row(_ r: Reading, _ time: Date) -> some View {
+        ReadingRow(
+            reading: r, now: time, accounts: model.snapshot.status?.accounts ?? [], open: model.opened == r.id,
+            copied: model.copied == r.id, toggle: { model.toggleDetails(r) }, copy: { model.copy(r) })
     }
 
     private var health: Health { model.snapshot.health }
@@ -141,23 +183,12 @@ struct MainWindow: View {
         }
     }
 
-    private var now: some View {
+    private func now(_ time: Date) -> some View {
         Section("Сейчас") {
             ForEach(model.activity.now) { r in
-                Row(symbol: "text.bubble.fill", color: .accentColor, title: Words.doing(r), hint: Words.hint(r))
-            }
-        }
-    }
-
-    private var recent: some View {
-        Section("Недавно") {
-            if model.activity.recent.isEmpty {
-                Text("Здесь появятся чтения: что, когда и какой ассистент.").foregroundStyle(.secondary)
-            }
-            ForEach(model.activity.recent.prefix(8)) { r in
-                ReadingRow(
-                    reading: r, accounts: model.snapshot.status?.accounts ?? [], open: model.opened == r.id,
-                    copied: model.copied == r.id, toggle: { model.toggleDetails(r) }, copy: { model.copy(r) })
+                Row(
+                    symbol: "text.bubble.fill", color: .accentColor, title: Words.doing(r),
+                    hint: Words.hint(r, now: time))
             }
         }
     }
@@ -307,6 +338,7 @@ struct ModelRow: View {
 /// Законченное чтение; нажатие открывает подробности.
 struct ReadingRow: View {
     let reading: Reading
+    let now: Date
     let accounts: [ServiceStatus.Account]
     let open: Bool
     let copied: Bool
@@ -318,7 +350,7 @@ struct ReadingRow: View {
             Button(action: toggle) {
                 Row(
                     symbol: reading.ok == false ? "exclamationmark.circle" : "clock", color: .secondary,
-                    title: Words.done(reading), hint: Words.hint(reading)
+                    title: Words.done(reading), hint: Words.hint(reading, now: now)
                 ) {
                     Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
                         .rotationEffect(.degrees(open ? 90 : 0)).accessibilityHidden(true)

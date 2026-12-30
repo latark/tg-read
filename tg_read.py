@@ -805,7 +805,7 @@ def single_run(timeout=LOCK_WAIT):
         os.close(fd)  # закрытие снимает блокировку
 
 
-ACTIVITY_KEEP = 30  # столько последних чтений помнит папка activity
+ACTIVITY_DAYS, ACTIVITY_KEEP = 7, 1000  # чтения за столько дней помнит папка activity, но не больше стольких записей
 _activity = None  # запись об идущей команде: (путь, данные)
 
 
@@ -901,7 +901,10 @@ def activity_done(folder, item):
                 old = json.load(f)["recent"]
         except Exception:
             old = []
-        write_json(recent, {"recent": [*(old if isinstance(old, list) else []), item][-ACTIVITY_KEEP:]})
+        since, until = item["ended"] - ACTIVITY_DAYS * 86400, item["ended"] + 86400  # позже — часы компьютера переводили
+        fresh = lambda r: isinstance(r, dict) and isinstance(r.get("ended"), (int, float)) and since < r["ended"] <= until  # noqa: E731
+        old = [r for r in old if fresh(r)] if isinstance(old, list) else []
+        write_json(recent, {"recent": [*old, item][-ACTIVITY_KEEP:]})
     finally:
         os.close(fd)
 
@@ -972,7 +975,7 @@ def make_client(extra_allowed=(), once=False):
     return RemoteClient(
         StringSession(), 1, "-", extra_allowed=extra_allowed,  # api_id и api_hash клиенту не нужны и не известны
         device_model="tg-read (только чтение)", system_version="macOS",
-        app_version="1.3.3", lang_code="ru", system_lang_code="ru", receive_updates=False,
+        app_version="1.3.4", lang_code="ru", system_lang_code="ru", receive_updates=False,
         flood_sleep_threshold=0 if once else FLOOD_SLEEP, request_retries=0 if once else 5,
         raise_last_call_error=True,  # после исчерпанных повторов — ошибка Telegram (код в main), а не ValueError
     )
@@ -7479,7 +7482,7 @@ def main():
 
     account_help = "какой аккаунт читать (имя из `accounts`); без флага — основной"
     p = argparse.ArgumentParser(description="Чтение своих чатов Telegram для ассистента; запись — только если человек включил режим write или full.")
-    why_help = "зачем это чтение — коротко, для списка «Недавно» в окне TG-Read; без имён, телефонов и цитат"
+    why_help = "зачем это чтение — коротко, для списка «История» в окне TG-Read; без имён, телефонов и цитат"
     p.add_argument("--account", type=account_name, help=account_help)
     p.add_argument("--why", metavar="ЦЕЛЬ", help=why_help)
     # И после команды: tg_read.py history Чат --account work. SUPPRESS — иначе подкоманда затёрла бы флаг перед ней

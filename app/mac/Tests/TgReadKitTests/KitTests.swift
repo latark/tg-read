@@ -203,11 +203,17 @@ private func status(_ json: String) throws -> ServiceStatus {
     try Data(item(7, "").utf8).write(to: dir.appending(path: "7.json"))
     try Data(item(8, "").utf8).write(to: dir.appending(path: "8.json"))  // этот процесс уже мёртв
     try Data("{".utf8).write(to: dir.appending(path: "9.json"))
-    let recent = "{\"recent\":[\(item(1, #","ended":2,"ok":true"#)),\(item(3, #","ended":4,"ok":false"#))]}"
+    // Записались не по порядку; одна испорчена, у другой время из будущего
+    let list = [
+        item(3, #","ended":4,"ok":false"#), item(1, #","ended":2,"ok":true"#), #"{"cmd":"history"}"#,
+        item(5, #","ended":900000"#),
+    ]
+    let recent = "{\"recent\":[\(list.joined(separator: ","))]}"
     try Data(recent.utf8).write(to: dir.appending(path: "recent.json"))
-    let a = Activity.load(dir) { $0 == 7 }
+    let a = Activity.load(dir, now: Date(timeIntervalSince1970: 100)) { $0 == 7 }
     #expect(a.now.map(\.pid) == [7])
     #expect(a.recent.map(\.pid) == [3, 1])
+    #expect(Activity.load(dir, now: Date(timeIntervalSince1970: 7 * 86400 + 3)).recent.map(\.pid) == [3])
     #expect(Activity.load(dir.appending(path: "нет")) == Activity())
 }
 
@@ -257,6 +263,26 @@ private func status(_ json: String) throws -> ServiceStatus {
     #expect(Activity.folded([late, early]).map(\.id) == [early.id])
     let words = Words.details(list[0], now: Date(timeIntervalSince1970: 3))
     #expect(words == "запуск из терминала · подряд: 2 · только что")
+}
+
+@Test func historyByDay() {
+    var utc = Calendar(identifier: .gregorian)
+    utc.timeZone = .gmt
+    let day = 86400.0
+    let new = { (t: Double) in Reading(pid: 1, cmd: "history", by: "Codex", started: t, ended: t, ok: true) }
+    // Одинаковые, но в разные дни: полночь их разделяет
+    let list = Activity.folded([new(3 * day + 60), new(3 * day), new(3 * day - 60), new(day + 3600)], utc)
+    #expect(list.map(\.times) == [2, 1, 1])
+    let now = Date(timeIntervalSince1970: 3 * day + 180)
+    let days = Activity(recent: list).byDay(utc)
+    #expect(days.map { Words.day($0.id, now: now, utc) } == ["Сегодня", "Вчера", "2 января"])
+    #expect(days.map(\.readings.count) == [1, 1, 1])
+    #expect(Activity(recent: list).byDay(utc, first: 2).count == 2)
+    #expect(
+        list.map { Words.details($0, now: now, utc) } == [
+            "Codex · подряд: 2 · 2 мин назад", "Codex · 23:59", "Codex · 01:00",
+        ])
+    #expect(Activity(recent: [new(1e300), new(-1e300)]).byDay(utc).count == 2)
 }
 
 @Test func strangeTime() {
