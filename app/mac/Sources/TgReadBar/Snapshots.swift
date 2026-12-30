@@ -40,8 +40,8 @@
             let status = service("read")
             let scenes: [(String, Snapshot, Activity)] = [
                 ("ready", Snapshot(health: .ready, status: status), Activity(now: [reading], recent: recent)),
-                ("look-write", Snapshot(health: .ready, status: status), Activity(recent: recent)),
-                ("look-full", Snapshot(health: .ready, status: status), Activity(recent: recent)),
+                ("look-write", Snapshot(health: .ready, status: status, chosen: "work"), Activity(recent: recent)),
+                ("look-full", Snapshot(health: .ready, status: status, chosen: "gone"), Activity(recent: recent)),
                 ("write", Snapshot(health: .ready, status: service("write")), Activity(recent: recent)),
                 ("full", Snapshot(health: .ready, status: service("full")), Activity(recent: recent)),
                 (

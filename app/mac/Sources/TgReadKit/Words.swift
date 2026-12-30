@@ -96,7 +96,10 @@ public enum Words {
         a.authLost != nil ? "нужен вход" : a.online == false ? "нет связи" : "подключён"
     }
 
-    public static let accountDefault = "Если аккаунт не назван, ассистент читает тот, что отмечен «по умолчанию»."
+    public static let accountMain = "Если вы не назвали аккаунт, ассистент работает с основным."
+    public static let accountMainLost =
+        "Выбранного основного аккаунта больше нет. Выберите другой: до этого ассистент читает первый из списка, а писать не может."
+    public static let accountMainFailed = "Основной аккаунт не изменился: не удалось сохранить выбор."
 
     public static func model(_ id: Model.ID) -> (title: String, program: String) {
         switch id {

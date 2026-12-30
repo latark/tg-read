@@ -49,12 +49,19 @@ struct MainWindow: View {
         let tints = Tint.numbers(accounts.map(\.name), of: Avatar.colors.count)
         return Section {
             ForEach(accounts) { a in
-                AccountRow(account: a, tint: tints[a.name] ?? 0, showDefault: accounts.count > 1)
+                AccountRow(
+                    account: a, tint: tints[a.name] ?? 0,
+                    isMain: accounts.count > 1 && a.name == model.snapshot.mainAccount,
+                    makeMain: model.snapshot.canBeMain(a) ? { model.setMain(a.name) } : nil)
             }
+            if model.snapshot.mainLost {
+                Label(Words.accountMainLost, systemImage: "exclamationmark.triangle").foregroundStyle(.secondary)
+            }
+            if let notice = model.accountNotice { Text(notice).foregroundStyle(.secondary) }
         } header: {
             Text("Аккаунты")
         } footer: {
-            if accounts.count > 1, accounts.contains(where: { $0.isDefault == true }) { Note(Words.accountDefault) }
+            if accounts.count > 1 { Note(Words.accountMain) }
         }
     }
 
@@ -209,7 +216,8 @@ struct Avatar: View {
 struct AccountRow: View {
     let account: ServiceStatus.Account
     let tint: Int
-    let showDefault: Bool
+    let isMain: Bool
+    let makeMain: (() -> Void)?
 
     var body: some View {
         HStack(spacing: 10) {
@@ -217,25 +225,30 @@ struct AccountRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(Words.accountTitle(account)).font(.headline).lineLimit(1)
-                    if showDefault, account.isDefault == true {
-                        Text("по умолчанию")
+                    if isMain {
+                        Text("основной")
                             .font(.caption).foregroundStyle(.secondary).fixedSize()
                             .padding(.horizontal, 6).padding(.vertical, 1)
                             .background(.quaternary, in: Capsule())
-                            .help(Words.accountDefault)
+                            .help(Words.accountMain)
                     }
                 }
                 Text(Words.accountHint(account)).font(.callout).foregroundStyle(.secondary).lineLimit(1)
                     .truncationMode(.middle)
             }
+            .accessibilityElement(children: .combine)
             Spacer(minLength: 12)
+            if let makeMain {
+                Button("Сделать основным", action: makeMain).controlSize(.small).fixedSize()
+                    .accessibilityLabel(
+                        "Сделать основным: \(Words.accountTitle(account)), \(Words.accountHint(account))")
+            }
             HStack(spacing: 6) {
                 Circle().fill(color).frame(width: 8, height: 8).accessibilityHidden(true)
                 Text(Words.accountState(account)).foregroundStyle(.secondary)
             }
             .fixedSize()
         }
-        .accessibilityElement(children: .combine)
     }
 
     private var color: Color { account.authLost != nil ? .red : account.online == false ? .orange : .green }

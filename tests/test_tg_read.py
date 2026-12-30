@@ -34,6 +34,7 @@ fails = 0
 real_make_client = tg.make_client  # тесты ниже её подменяют
 tg.ReadOnlyClient.MIN_INTERVAL = 0  # пауза между запросами проверяется отдельно, ниже
 tg.CACHE_DIR = os.path.join(tempfile.mkdtemp(), "cache")  # до первой команды: настоящий кэш не трогаем
+tg.MAIN_FILE = os.path.join(tempfile.mkdtemp(), "main-account")  # и выбор человека
 
 
 def check(name, ok):

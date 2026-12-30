@@ -17,6 +17,7 @@ final class AppModel {
     // Не @State в окне: в SDK macOS 27 это макрос из Xcode, а собирать надо и с одними Command Line Tools
     var viewed: AccessMode?
     var accessNotice: String?
+    var accountNotice: String?
     var models: [Model]?
     var modelsFailed = false
     var connecting: Model.ID?
@@ -121,6 +122,17 @@ final class AppModel {
             p.waitUntilExit()
             return (p.terminationStatus, text, String(decoding: problem, as: UTF8.self))
         }.value
+    }
+
+    /// Основной аккаунт. Службе знать о нём не нужно: выбор читает tg_read.py при каждом запуске.
+    func setMain(_ name: String) {
+        do {
+            try MainAccount.save(name, paths)
+            snapshot.chosen = name
+            accountNotice = nil
+        } catch {
+            accountNotice = Words.accountMainFailed
+        }
     }
 
     var access: AccessMode { AccessMode(service: snapshot.status?.access) }

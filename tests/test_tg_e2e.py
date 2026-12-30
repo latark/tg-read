@@ -57,6 +57,7 @@ fails = 0
 RUN = tempfile.mkdtemp(dir=SHORT_TMP)
 os.chmod(RUN, 0o700)
 tgd.RUN_DIR = tg.RUN_DIR = RUN
+tg.MAIN_FILE = os.path.join(RUN, "main-account")  # не настройка человека
 tgd.LOG_DIR = tempfile.mkdtemp(dir=SHORT_TMP)  # журнал — временный: настоящий ~/Library/Logs/tg-read тесты не читают и не пишут
 tg.SOCK_PATH = os.path.join(RUN, tgd.SOCK_NAME)
 tgd.MIN_INTERVAL = 0
@@ -1462,11 +1463,11 @@ DAEMON.daemon.username = "artem_example"
 WORK.seen.clear()
 SERVER.seen.clear()
 code, out, err = run("accounts")
-check("accounts: оба аккаунта, «main» — по умолчанию, к Telegram не обращались",
-      code == 0 and "«main» — по умолчанию: Артём (@artem_example); работает" in out and "«work»: Работа; работает" in out
+check("accounts: оба аккаунта, «main» — основной, к Telegram не обращались",
+      code == 0 and "«main» — основной: Артём (@artem_example); работает" in out and "«work»: Работа; работает" in out
       and "--account" in out and not SERVER.seen and not WORK.seen)
 code, out, err = run("status")
-check("без --account — аккаунт по умолчанию «main»", code == 0 and "«main»" in out and "Артём" in out and not WORK.seen)
+check("без --account — основной «main»", code == 0 and "«main»" in out and "Артём" in out and not WORK.seen)
 SERVER.seen.clear()
 code, out, err = run("--account", "work", "status")
 check("--account work перед командой — запросы ушли аккаунту work, не main",
@@ -1506,6 +1507,56 @@ del DAEMON.hub.handle
 check("--account при процессе прежней версии — код 2 «после обновления», а не тихо чужой аккаунт; без --account работает",
       code == 2 and "после обновления" in err and "Работа" not in out and not WORK.seen
       and code_plain == 0 and "Артём" in out_plain)
+# --- основной аккаунт: выбор человека вместо первого в записи ---
+WORK.seen.clear()
+code, out, err = run("accounts", "--main", "work")
+check("accounts --main work: сохранено (600), отметка у work, к Telegram не обращались",
+      code == 0 and "«work» — основной" in out and "«main»: " in out and Path(tg.MAIN_FILE).read_text() == "work\n"
+      and os.stat(tg.MAIN_FILE).st_mode & 0o777 == 0o600 and not SERVER.seen and not WORK.seen)
+code, out, err = run("status")
+check("без --account читается выбранный work", code == 0 and "«work»" in out and WORK.seen and not SERVER.seen and not err)
+WORK.seen.clear()
+code, out, err = run("--account", "main", "status")
+check("--account сильнее выбора", code == 0 and "«main»" in out and not WORK.seen)
+os.environ["TG_READ_IGNORE_MAIN"] = "1"
+code, out, err = run("status")
+del os.environ["TG_READ_IGNORE_MAIN"]
+check("TG_READ_IGNORE_MAIN: выбор не учитывается", code == 0 and "«main»" in out and not WORK.seen)
+code, out, err = run("accounts", "--main", "nope")
+check("accounts --main неизвестного — код 2, прежний выбор цел", code == 2 and "main, work" in err and "выбран основным" not in err and Path(tg.MAIN_FILE).read_text() == "work\n")
+Path(tg.MAIN_FILE).write_text("gone\n")
+code, out, err = run("status")
+check("основного больше нет: чтение — от первого, с предупреждением", code == 0 and "«main»" in out and "«gone»" in err and "--main" in err)
+code, out, err = run("accounts")
+check("…accounts говорит, что основного нет, и никого им не называет", code == 0 and " — основной" not in out and "«gone»" in out and "--main" in out)
+code, out, err = run("mark-read", "@vasya")
+check("…а запись — отказ, из другого аккаунта ничего не ушло",
+      code == 2 and "gone" in err and "выбран основным" in err and not SERVER.seen and not WORK.seen)
+tg.ACCOUNT, tg._CHOSEN, tg._CHANGES, tg._ACTIVE = "gone", True, False, "gone"  # watch: переподключение после выхода из аккаунта
+try:
+    asyncio.run(tg.open_link())
+    switched = True
+except tg.UnknownAccount:
+    switched = False
+check("посреди работы аккаунт не подменяется", not switched)
+tg.ACCOUNT, tg._CHOSEN, tg._ACTIVE = None, False, None
+for bad in ("", "Не имя", "../x", "a" * 200):
+    Path(tg.MAIN_FILE).write_text(bad)
+    WORK.seen.clear()
+    code, out, err = run("mark-read", "@vasya")
+    check(f"испорченный выбор {bad[:8]!r}: запись — отказ до Telegram", code == 2 and "Ничего не сделано" in err and not SERVER.seen and not WORK.seen)
+code, out, err = run("status")
+check("…а чтение — от первого, с предупреждением", code == 0 and "«main»" in out and "не удалось прочитать" in err)
+Path(tg.MAIN_FILE).write_text("work")
+os.chmod(tg.MAIN_FILE, 0)
+code, out, err = run("mark-read", "@vasya")
+check("выбор закрыт для чтения: запись — отказ", code == 2 and "Ничего не сделано" in err and not SERVER.seen and not WORK.seen)
+os.remove(tg.MAIN_FILE)
+DAEMON.hub.handle = DAEMON.daemon.handle
+code, out, err = run("accounts", "--main", "main")
+del DAEMON.hub.handle
+check("accounts --main при службе прежней версии — отказ, а не молчание", code not in (0, None) and not os.path.exists(tg.MAIN_FILE))
+
 WORK.flood = errors.SessionRevokedError(None)
 code, out, err = run("--account", "work", "status")
 check("отозвана сессия work — подсказка именно для него: tg-readd login --account work",

@@ -88,6 +88,7 @@ fails = 0
 RUN = tempfile.mkdtemp(dir=SHORT_TMP)  # короткий путь: у сокетов Unix предел ~100 знаков
 os.chmod(RUN, 0o700)
 tgd.RUN_DIR, tg.RUN_DIR = RUN, RUN
+tg.MAIN_FILE = os.path.join(RUN, "main-account")  # не настройка человека
 tgd.LOG_DIR = tempfile.mkdtemp(dir=SHORT_TMP)  # журнал — временный: настоящий ~/Library/Logs/tg-read тесты не читают и не пишут
 tg.SOCK_PATH = os.path.join(RUN, "tg-readd.sock")
 tgd.MIN_INTERVAL = 0

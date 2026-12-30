@@ -103,9 +103,43 @@ public struct Paths: Sendable {
 public struct Snapshot: Equatable, Sendable {
     public var health: Health
     public var status: ServiceStatus?
-    public init(health: Health, status: ServiceStatus? = nil) {
+    /// Аккаунт, который человек выбрал основным; его могли с тех пор убрать.
+    public var chosen: String?
+
+    public init(health: Health, status: ServiceStatus? = nil, chosen: String? = nil) {
         self.health = health
         self.status = status
+        self.chosen = chosen
+    }
+
+    /// Основной аккаунт: выбранный человеком, а пока он не выбирал — первый в службе. nil — выбранного больше нет.
+    public var mainAccount: String? {
+        status?.accounts?.first { chosen == nil ? $0.isDefault == true : $0.name == chosen }?.name
+    }
+
+    /// Выбранного аккаунта больше нет: tg_read.py читает первый, а писать отказывается, пока человек не выберет другой.
+    public var mainLost: Bool { chosen != nil && mainAccount == nil }
+
+    /// Показывать ли у аккаунта кнопку «Сделать основным».
+    public func canBeMain(_ a: ServiceStatus.Account) -> Bool {
+        ((status?.accounts?.count ?? 0) > 1 || mainLost) && a.name != mainAccount && a.authLost == nil
+    }
+}
+
+/// Основной аккаунт: одна строка в файле, который читает tg_read.py (MAIN_FILE).
+public enum MainAccount {
+    static func file(_ paths: Paths) -> URL { paths.run.appending(path: "main-account") }
+
+    /// nil — человек не выбирал; пустая строка — выбирал, но файл не прочитать.
+    public static func load(_ paths: Paths) -> String? {
+        guard FileManager.default.fileExists(atPath: file(paths).path) else { return nil }
+        let text = (try? String(contentsOf: file(paths), encoding: .utf8)) ?? ""
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public static func save(_ name: String, _ paths: Paths) throws {
+        try Data((name + "\n").utf8).write(to: file(paths), options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file(paths).path)
     }
 }
 
@@ -129,7 +163,7 @@ public enum Service {
         guard let reply = ask(paths.run.appending(path: "tg-readd.sock").path),
             let status = try? JSONDecoder().decode(Reply.self, from: reply).status
         else { return Snapshot(health: .silent) }
-        return Snapshot(health: health(status), status: status)
+        return Snapshot(health: health(status), status: status, chosen: MainAccount.load(paths))
     }
 
     /// Вышла ли новая версия: так записала проверка обновлений (update_check.py), и с тех пор службу не обновляли.

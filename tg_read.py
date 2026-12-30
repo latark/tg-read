@@ -155,11 +155,15 @@ CACHE_DIR = os.path.join(os.path.expanduser("~"), *((".cache",) if LINUX else ("
 # паузы Telegram, стоп ограниченного аккаунта) у каждого свой: CACHE_DIR/accounts/<имя>; общая — только блокировка
 ACCOUNT_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,19}")
 DEFAULT_ACCOUNT = "main"
-ACCOUNT = None  # --account: какой аккаунт читать; None — первый в tg-read (его имя сообщит процесс)
+ACCOUNT = None  # --account или основной; None — первый в tg-read (его имя сообщит процесс)
+_CHOSEN = False  # ACCOUNT взят из MAIN_FILE, а не из --account
+_CHANGES = False  # команда пишет в Telegram: взять вместо пропавшего основного другой аккаунт нельзя
 _ACTIVE = None  # имя аккаунта, которое подтвердил процесс в ответе hello
 # Сокет процесса tg-read (tg_readd.py): те же папка и имя, что там
 RUN_DIR = os.environ.get("TG_READ_RUN_DIR") or (
     "/run/tg-read" if LINUX else os.path.join(os.path.expanduser("~"), "Library", "Application Support", "tg-read"))
+# Основной аккаунт: его выбирает человек в окне TG-Read или командой `accounts --main`. Одна строка — имя
+MAIN_FILE = os.path.join(os.path.expanduser("~"), ".config", "tg-read", "main-account") if LINUX else os.path.join(RUN_DIR, "main-account")
 SOCK_PATH = os.path.join(RUN_DIR, "tg-readd.sock")
 PROTO = 1
 MAX_REPLY = 64 * 1024 * 1024
@@ -671,8 +675,7 @@ class RemoteClient(ReadOnlyClient):
 
     async def connect(self):
         global _ACTIVE
-        self._link = DaemonLink(account=ACCOUNT)
-        info = await self._link.open()
+        self._link, info = await open_link()
         if self._link.telethon not in (None, __version__):
             await self._link.close()
             raise OtherVersion
@@ -909,7 +912,7 @@ def make_client(extra_allowed=(), once=False):
     return RemoteClient(
         StringSession(), 1, "-", extra_allowed=extra_allowed,  # api_id и api_hash клиенту не нужны и не известны
         device_model="tg-read (только чтение)", system_version="macOS",
-        app_version="1.3.1", lang_code="ru", system_lang_code="ru", receive_updates=False,
+        app_version="1.3.2", lang_code="ru", system_lang_code="ru", receive_updates=False,
         flood_sleep_threshold=0 if once else FLOOD_SLEEP, request_retries=0 if once else 5,
         raise_last_call_error=True,  # после исчерпанных повторов — ошибка Telegram (код в main), а не ValueError
     )
@@ -2970,9 +2973,59 @@ async def cmd_status(args):
     print(f"Аккаунт tg-read «{_ACTIVE}»: вошли как {display(me)}{username}. Telegram Premium: {premium}.")
 
 
+CHOOSE_MAIN = "Выбрать основной — в окне TG-Read или `tg_read.py accounts --main ИМЯ`."
+
+
+def main_account():
+    """Имя основного аккаунта; None — человек его не выбирал, "" — выбирал, но файл не прочитать. TG_READ_IGNORE_MAIN — для программ, которые хранят id чатов
+    без имени аккаунта: после смены основного их id ушли бы не в тот аккаунт."""
+    if os.environ.get("TG_READ_IGNORE_MAIN"):
+        return None
+    try:
+        with open(MAIN_FILE, encoding="utf-8") as f:
+            name = f.read(100).strip()
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        return ""
+    return name if ACCOUNT_RE.fullmatch(name) else ""
+
+
+def save_main_account(name):
+    """Замена целиком: команда, которая читает файл в этот миг, увидит прежнее имя или новое, но не половину."""
+    folder = os.path.dirname(MAIN_FILE)
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=folder, prefix=".main-account-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(name + "\n")
+        os.replace(tmp, MAIN_FILE)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+async def open_link():
+    """Соединение с нужным аккаунтом. Основного в tg-read больше нет — чтение идёт от первого, с предупреждением; запись — отказ.
+    Только при первом подключении: посреди работы (watch) аккаунт не меняется."""
+    global ACCOUNT, _CHOSEN
+    link = DaemonLink(account=ACCOUNT)
+    try:
+        return link, await link.open()
+    except UnknownAccount:
+        if not _CHOSEN or _CHANGES or _ACTIVE is not None:
+            raise
+    gone, ACCOUNT, _CHOSEN = ACCOUNT, None, False
+    link = DaemonLink(account=None)
+    info = await link.open()
+    print(f"tg-read: основного аккаунта «{gone}» в tg-read нет, читаю «{link.account}». {CHOOSE_MAIN}", file=sys.stderr)
+    return link, info
+
+
 async def cmd_accounts(args):
     """Аккаунты в tg-read (без запросов к Telegram): имя, кто это, принята ли сессия. Читать другой — --account ИМЯ."""
-    link = DaemonLink(account=ACCOUNT)
+    link = DaemonLink(account=args.account)
     await link.open()
     try:
         reply = await link.ask({"op": "accounts"})
@@ -2980,19 +3033,35 @@ async def cmd_accounts(args):
         await link.close()
     accounts = reply.get("accounts") if isinstance(reply, dict) else None
     if not isinstance(accounts, list):  # процесс прежней версии: один аккаунт
+        if args.main:
+            raise SystemExit("Основной аккаунт не сохранён: служба tg-read прежней версии читает один аккаунт. Обновите её.")
         print(f"Аккаунт один: «{link.account}». Несколько аккаунтов — после обновления tg-read.")
         return
-    default = reply.get("default")
+    names = [a.get("name") for a in accounts if isinstance(a, dict)]
+    if args.main:
+        if args.main not in names:
+            raise UnknownAccount(f"аккаунта «{args.main}» в tg-read нет; есть: {', '.join(n for n in names if ACCOUNT_RE.fullmatch(str(n)))}")
+        try:
+            save_main_account(args.main)
+        except OSError as e:
+            raise SystemExit(f"Основной аккаунт не сохранён: {e.strerror or e}") from None
+    chosen = main_account()
+    default = reply.get("default") if chosen is None else chosen
     for a in accounts:
         if not isinstance(a, dict) or not ACCOUNT_RE.fullmatch(str(a.get("name"))):
             continue
         state = ("сессию не принимает — вход заново: tg-readd login --account " + a["name"] if a.get("auth_lost")
                  else "работает" if a.get("ready") else "подключается" + (f" ({one_line(a['network'], 120)})" if a.get("network") else ""))
-        mark = " — по умолчанию" if a["name"] == default else ""
+        mark = " — основной" if a["name"] == default else ""
         nick = f" (@{one_line(a['username'], NAME_MAX)})" if a.get("username") else ""
         print(f"«{a['name']}»{mark}: {one_line(a.get('account') or '—', NAME_MAX)}{nick}; {state}")
+    lost = chosen is not None and chosen not in names
+    if lost:
+        print(f"{f'Основного аккаунта «{chosen}» больше нет' if chosen else 'Не удалось прочитать, какой аккаунт основной'}: без --account читается "
+              f"«{one_line(str(reply.get('default')), NAME_MAX)}», а пишущие команды отказывают. {CHOOSE_MAIN}")
     if len(accounts) > 1:
-        print("Читать другой аккаунт: tg_read.py --account ИМЯ <команда>.")
+        print("Читать другой аккаунт: tg_read.py --account ИМЯ <команда>."
+              + ("" if lost else " Без --account — основной; сменить его — в окне TG-Read или accounts --main ИМЯ."))
 
 
 async def all_folders(client):
@@ -7083,7 +7152,7 @@ def access_of(reply):
 
 async def cmd_access(args):
     """Режим процесса (без запросов к Telegram). Менять его отсюда нельзя."""
-    link = DaemonLink(account=ACCOUNT)
+    link = DaemonLink(account=args.account)
     await link.open()
     try:
         mode = access_of(await link.ask({"op": "status"}))
@@ -7348,7 +7417,7 @@ def main():
             raise argparse.ArgumentTypeError("латиница в нижнем регистре, цифры, «_» и «-», до 20 знаков (как в tg-readd login --account)")
         return v
 
-    account_help = "какой аккаунт читать (имя из `accounts`); без флага — аккаунт по умолчанию"
+    account_help = "какой аккаунт читать (имя из `accounts`); без флага — основной"
     p = argparse.ArgumentParser(description="Чтение своих чатов Telegram для ассистента; запись — только если человек включил режим write или full.")
     p.add_argument("--account", type=account_name, help=account_help)
     # И после команды: tg_read.py history Чат --account work. SUPPRESS — иначе подкоманда затёрла бы флаг перед ней
@@ -7359,7 +7428,8 @@ def main():
     sub.add_parser = lambda *a, **k: _add_parser(*a, parents=[acc], **k)
     sub.add_parser("login")  # вход и выход — tg_readd.py: здесь только подсказка
     sub.add_parser("status")
-    sub.add_parser("accounts", help="аккаунты в tg-read и их состояние")
+    ac = sub.add_parser("accounts", help="аккаунты в tg-read и их состояние; --main ИМЯ — выбрать основной")
+    ac.add_argument("--main", type=account_name, metavar="ИМЯ", help="сделать аккаунт основным: он читается, когда --account не указан")
     sub.add_parser("logout")
     sub.add_parser("folders")
     c = sub.add_parser("chats")
@@ -7688,9 +7758,17 @@ def main():
     if getattr(args, "files_max", 1) <= 0 or getattr(args, "files_mb", 1) <= 0:
         p.error("--files-max и --files-mb должны быть больше нуля")
 
-    global FULL_TEXT, ACCOUNT, _ACTIVE
+    global FULL_TEXT, ACCOUNT, _ACTIVE, _CHOSEN, _CHANGES
     FULL_TEXT = bool(getattr(args, "full", False))
-    ACCOUNT, _ACTIVE = args.account, None
+    own = args.cmd in OFFLINE or args.cmd in ("accounts", "access")  # выбор им не нужен или они разбирают его сами
+    chosen = None if args.account or own else main_account()
+    ACCOUNT, _ACTIVE = args.account or chosen or None, None
+    _CHOSEN, _CHANGES = bool(chosen), command_name(args) in WRITE_COMMANDS
+    if chosen == "":
+        print(f"tg-read: не удалось прочитать, какой аккаунт основной ({MAIN_FILE}). "
+              + ("Ничего не сделано: назовите аккаунт (--account ИМЯ). " if _CHANGES else "Читаю первый в tg-read. ") + CHOOSE_MAIN, file=sys.stderr)
+        if _CHANGES:
+            sys.exit(2)
     # Видно, когда Telegram просит паузу и скрипт её выжидает
     logging.basicConfig(format="tg-read: %(message)s", level=logging.WARNING)
     logging.getLogger("telethon.client.users").setLevel(logging.INFO)
@@ -7702,11 +7780,16 @@ def main():
         alone = not (quick or args.cmd in ("watch", "group") or args.cmd in WRITE_COMMANDS)
         with single_run() if alone else contextlib.nullcontext(), contextlib.nullcontext() if quick else activity(args.cmd):
             asyncio.run(globals()[f"cmd_{args.cmd.replace('-', '_')}"](args))
+        if _CHANGES and _ACTIVE:
+            print(f"Аккаунт: «{_ACTIVE}».")
     except ReadOnlyViolation as e:
         # Клиент обновляется сразу, а процесс — установкой человека: новую команду старый процесс отклоняет
         hint = f". Скорее всего, {OLD_DAEMON}" if args.cmd in NEW_READS else ""
         raise SystemExit(f"Остановлено защитой «только чтение»: {e}{hint}") from None
     except UnknownAccount as e:
+        if _CHOSEN:
+            print(f"tg-read: {e}. Этот аккаунт выбран основным. Назовите аккаунт (--account ИМЯ). {CHOOSE_MAIN}", file=sys.stderr)
+            sys.exit(2)
         print(f"tg-read: {e}. Список — tg_read.py accounts; добавить аккаунт — tg-readd login --account ИМЯ "
               "(в терминале пользователя).", file=sys.stderr)
         sys.exit(2)

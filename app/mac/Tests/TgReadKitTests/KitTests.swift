@@ -110,6 +110,29 @@ private func status(_ json: String) throws -> ServiceStatus {
     #expect(a.map(\.isDefault) == [true, nil, nil])
 }
 
+@Test func mainAccount() throws {
+    let dir = temp()
+    let paths = try paths(dir, state: nil)
+    let two = try status(#"{"started":1,"accounts":[{"name":"main","default":true},{"name":"work"}]}"#)
+    func now(_ s: ServiceStatus) -> Snapshot { Snapshot(health: .ready, status: s, chosen: MainAccount.load(paths)) }
+    func shown() -> String? { now(two).mainAccount }
+    func buttons(_ s: ServiceStatus) -> [String] { (s.accounts ?? []).filter(now(s).canBeMain).map(\.name) }
+    let one = try status(#"{"started":1,"accounts":[{"name":"main","default":true}]}"#)
+    #expect(buttons(two) == ["work"] && buttons(one).isEmpty && !now(two).mainLost)
+    #expect(shown() == "main")
+    try MainAccount.save("work", paths)
+    #expect(shown() == "work")
+    #expect(try String(contentsOf: dir.appending(path: "main-account"), encoding: .utf8) == "work\n")
+    let file = try FileManager.default.attributesOfItem(atPath: dir.appending(path: "main-account").path)
+    #expect(file[.posixPermissions] as? Int == 0o600)
+    #expect(buttons(two) == ["main"])
+    for lost in ["gone", ""] {  // из выбранного аккаунта вышли; файл испорчен
+        try MainAccount.save(lost, paths)
+        #expect(shown() == nil && now(two).mainLost)
+        #expect(buttons(two) == ["main", "work"] && buttons(one) == ["main"])
+    }
+}
+
 @Test func tints() {
     let names = ["main", "om", "work", "a", "b", "c", "d", "e"]
     let all = Tint.numbers(names, of: 8)

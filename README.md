@@ -279,8 +279,10 @@ W=$(printf "%s\n" "$M" | /usr/bin/awk "\$2==\"install/install.py\" {print \$1}")
 открыт (Telegram → Настройки → Устройства → «Подключить устройство»), и подтверждают устройство, имя которого начинается с «tg-read»; вход
 завершится в течение ~30 с после сканирования, облачный пароль спросит, если он есть. Работает и для первого входа (`login --qr`).
 Все аккаунты — в одной записи под хранителем и в одном процессе, у каждого своя сессия, своя пауза Telegram и свой кэш чатов
-(`~/Library/Caches/tg-read/accounts/<имя>`). Читать другой аккаунт — `tg_read.py --account work <команда>`, без флага — первый в
-записи; список и состояние — `tg_read.py accounts`. Сессию, которую Telegram отозвал, `login --account ИМЯ` заменяет сам — `logout`
+(`~/Library/Caches/tg-read/accounts/<имя>`). Читать другой аккаунт — `tg_read.py --account work <команда>`, без флага — основной.
+Основной выбирают в окне TG-Read (кнопка «Сделать основным») или командой `tg_read.py accounts --main work`; пока не выбран — первый в
+записи. Выбор действует сразу для всех ассистентов, службу он не меняет. Основного больше нет (вышли из него) — чтение идёт от первого в записи с
+предупреждением, а отправка, правка и удаление отказывают, пока аккаунт не назван или не выбран новый основной. Список и состояние — `tg_read.py accounts`. Сессию, которую Telegram отозвал, `login --account ИМЯ` заменяет сам — `logout`
 перед этим не нужен; живую не заменяет. Выйти из одного — `tg-readd logout --account ИМЯ`, из всех и удалить запись целиком —
 `tg-readd logout --all`. Новые аккаунты добавляйте, когда выход в интернет для tg-readd постоянный (одна страна, без переключений):
 свежий вход стороннего клиента Telegram проверяет строже всего.
@@ -394,7 +396,7 @@ echo "Буду в семь" | ./tg_read.py send "Семья"        # режим
 | Команда | Что делает |
 |---|---|
 | `tg_read.py status` | под каким аккаунтом вошли |
-| `tg_read.py accounts` | аккаунты в tg-read и их состояние; `--account ИМЯ` перед или после любой команды — читать этот аккаунт |
+| `tg_read.py accounts` | аккаунты в tg-read и их состояние; `--main ИМЯ` — выбрать основной; `--account ИМЯ` перед или после любой команды — читать этот аккаунт |
 | `tg_read.py chats -q проект` | найти чат: id, тип, название, непрочитано |
 | `tg_read.py folders` | папки Telegram |
 | `tg_read.py chats --folder Mentoring` | чаты одной папки (так же у `unread --folder`) |
@@ -539,7 +541,7 @@ app/mac/scripts/build-app.sh /Applications
 
 **Обновление** — та же строка. Только службу обновляет `/usr/local/opt/tg-readd/bin/tg-readd-update`.
 **Удаление:** `/usr/local/opt/tg-readd/bin/tg-readd logout --all`, `/usr/local/opt/tg-readd/bin/tg-readd-uninstall`, затем удалите
-`~/.local/share/tg-read`, `~/.cache/tg-read` и файлы `tg-read.desktop` в `~/.config/autostart` и `~/.local/share/applications`.
+`~/.local/share/tg-read`, `~/.cache/tg-read`, `~/.config/tg-read` и файлы `tg-read.desktop` в `~/.config/autostart` и `~/.local/share/applications`.
 
 **В GNOME** значки на панели показывает расширение AppIndicator: в Ubuntu оно уже есть, в Fedora и Debian его ставят отдельно. Без него
 всё, кроме значка, работает: состояние — `/usr/local/opt/tg-readd/bin/tg-readd status`.
