@@ -842,25 +842,56 @@ def caller():
     chat = chat if re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z-]{7,63}", chat) else ""
     with contextlib.suppress(OSError):
         folder = os.getcwd()
-    if folder != one_line(folder.encode("utf-8", "replace").decode()):  # имя с управляющими знаками или не в UTF-8
+    if not plain(folder):
         folder = ""
     if chat and by == "Claude Code":
-        found = chat_folder(folder, chat) if folder else None
+        found = chat_folder(folder, chat)
         folder, chat = found or folder, chat if found else ""  # без своей папки чат не открыть
     return by, chat, folder
 
 
+def plain(path):
+    """Путь в UTF-8 и без управляющих и невидимых знаков."""
+    return path == one_line(path.encode("utf-8", "replace").decode())
+
+
+def chat_code(path):
+    """Так Claude Code называет каталог, где лежат чаты папки."""
+    return re.sub(r"[^0-9A-Za-z]", "-", path)
+
+
 def chat_folder(folder, chat):
-    """Папка, где начат чат Claude Code: команда могла уйти в подпапку, а продолжить чат можно только оттуда. Файл чата не
+    """Папка, где начат чат Claude Code: команда могла уйти в другую, а продолжить чат можно только оттуда. Файл чата не
     открывается — важно лишь, в каталоге какой папки он лежит. None — не нашлась."""
     chats = os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"), "projects")
     at = folder
-    while True:
-        if os.path.exists(os.path.join(chats, re.sub(r"[^0-9A-Za-z]", "-", at), chat + ".jsonl")):
+    while at:
+        if os.path.exists(os.path.join(chats, chat_code(at), chat + ".jsonl")):
             return at
-        if os.path.dirname(at) == at:
-            return None
-        at = os.path.dirname(at)
+        at = os.path.dirname(at) if os.path.dirname(at) != at else ""
+    with contextlib.suppress(OSError):
+        for name in sorted(os.listdir(chats)):
+            if os.path.exists(os.path.join(chats, name, chat + ".jsonl")) and (at := coded_folder(name)):
+                return at
+    return None
+
+
+def coded_folder(code):
+    """Настоящая папка по имени каталога чатов. Знаки в нём заменены, поэтому путь ищется от корня, только по подходящим папкам.
+    None — такой нет или их несколько: угадывать нельзя."""
+    left, found = ["/"], None
+    while left:
+        with contextlib.suppress(OSError), os.scandir(left.pop()) as inside:  # нет доступа к одной — ищем в остальных
+            for e in inside:
+                own = chat_code(e.path)
+                if (code == own or code.startswith(own + "-")) and e.is_dir(follow_symlinks=False) and plain(e.path):
+                    if code != own:
+                        left.append(e.path)
+                    elif found:
+                        return None
+                    else:
+                        found = e.path
+    return found
 
 
 @contextlib.contextmanager
@@ -880,6 +911,12 @@ def activity(cmd, why=""):
     try:
         yield
         ok = True
+        # Чат ассистента мог начаться до появления --why. О purpose напоминает сам MCP-сервер: stderr у него — среди данных
+        quiet = cmd in ("status", "accounts") or os.environ.get("TG_READ_CLIENT") or not sys.stderr
+        if by and not info["why"] and not quiet:
+            with contextlib.suppress(OSError):
+                print('tg-read: цель не указана. В следующий раз добавьте --why "…" — задачу пользователя одной строкой: он видит её '
+                      "в окне TG-Read. Эту команду не повторяйте.", file=sys.stderr)
     except SystemExit as e:
         ok = e.code in (None, 0)
         raise
@@ -975,7 +1012,7 @@ def make_client(extra_allowed=(), once=False):
     return RemoteClient(
         StringSession(), 1, "-", extra_allowed=extra_allowed,  # api_id и api_hash клиенту не нужны и не известны
         device_model="tg-read (только чтение)", system_version="macOS",
-        app_version="1.3.4", lang_code="ru", system_lang_code="ru", receive_updates=False,
+        app_version="1.3.5", lang_code="ru", system_lang_code="ru", receive_updates=False,
         flood_sleep_threshold=0 if once else FLOOD_SLEEP, request_retries=0 if once else 5,
         raise_last_call_error=True,  # после исчерпанных повторов — ошибка Telegram (код в main), а не ValueError
     )

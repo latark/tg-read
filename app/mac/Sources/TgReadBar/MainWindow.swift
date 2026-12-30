@@ -60,6 +60,10 @@ struct MainWindow: View {
             .formStyle(.grouped)
         }
         .onDisappear { model.shown = AppModel.page }
+        // Закрытие окна onDisappear не вызывает
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) {
+            if ($0.object as? NSWindow)?.title == "TG-Read" { model.shown = AppModel.page }
+        }
     }
 
     private func row(_ r: Reading, _ time: Date) -> some View {

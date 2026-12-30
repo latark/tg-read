@@ -244,6 +244,14 @@ private func status(_ json: String) throws -> ServiceStatus {
     #expect(new("Cursor", "/a", id).resume == nil)
     let r = new("Codex", "/Users/a/p", id)
     #expect(Words.hint(r, now: Date(timeIntervalSince1970: 200)) == "Сверяю время\nCodex · 2 мин назад")
+    let hint = { (by: String, why: String?) in
+        Words.hint(
+            Reading(pid: 1, cmd: "history", by: by, why: why, started: 0, ended: 75),
+            now: Date(timeIntervalSince1970: 200))
+    }
+    #expect(hint("Codex", "") == "Цель не указана\nCodex · 2 мин назад")
+    #expect(hint("", "") == "запуск из терминала · 2 мин назад")
+    #expect(hint("", nil) == "2 мин назад")
     let facts = Words.facts(r, accounts: [], home: "/Users/a", zone: .gmt).map { "\($0): \($1)" }
     #expect(facts == ["Аккаунт: work", "Начато: 1 января, 00:00:00", "Длилось: 1 мин 15 с", "Папка: ~/p"])
 }

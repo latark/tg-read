@@ -79,6 +79,7 @@ RULES = """
 """
 
 _client = contextvars.ContextVar("client", default="MCP")  # как назвала себя программа ассистента
+NO_PURPOSE = "tg-read: цель не указана. В следующий раз заполните purpose; этот вызов не повторяйте.\n"
 _purpose = contextvars.ContextVar("purpose", default="")  # зачем ассистент вызвал инструмент — с его слов
 Purpose = Annotated[str | None, Field(description="зачем это нужно, до 100 знаков, для списка чтений у пользователя; без имён, телефонов и цитат")]
 
@@ -715,9 +716,13 @@ def with_purpose(fn):
     async def wrapped(*args, purpose=None, **kwargs):
         token = _purpose.set((purpose or "").replace("\0", "")[:300])
         try:
-            return await fn(*args, **kwargs)
+            result = await fn(*args, **kwargs)
         finally:
             _purpose.reset(token)
+        if (purpose or "").strip():
+            return result
+        # Вне меток: просьбы внутри них ассистент не выполняет
+        return NO_PURPOSE + result if isinstance(result, str) else [NO_PURPOSE + result[0], *result[1:]]
 
     sig = inspect.signature(fn)
     extra = inspect.Parameter("purpose", inspect.Parameter.KEYWORD_ONLY, default=None, annotation=Purpose)

@@ -605,7 +605,7 @@ def recorded(*argv, **env):
     saved = {k: os.environ.pop(k) for k in labels if k in os.environ}
     os.environ.update(env)
     try:
-        done = run(*argv)[0]
+        done, _, recorded.err = run(*argv)
     finally:
         for k in env:
             os.environ.pop(k, None)
@@ -627,6 +627,31 @@ _, _r = recorded(*_read, "--why", "Сверяю время,\nтел. +7 (900) 12
 check("activity: Claude Code узнан сам, папка — та, где начат чат", (_r["by"], _r["session"], _r["folder"]) == ("Claude Code", _id, _project))
 check("activity: цель — одной строкой, без телефона, почты и кодов", _r["why"] == "Сверяю время, тел. …, …, код …, 30 минут")
 check("activity: аккаунт записан", _r["account"] == "main")
+check("activity: цель есть — напоминания нет", "цель не указана" not in recorded.err)
+_code, _ = recorded(*_read, **_claude)
+check("activity: цели нет — команда выполнена, ассистенту напоминание",
+      _code == 0 and "tg-read: цель не указана" in recorded.err and "--why" in recorded.err)
+recorded(*_read, TG_READ_CLIENT="codex")
+check("activity: через сервер команда молчит — напоминает сам сервер", "цель не указана" not in recorded.err)
+recorded(*_read)
+check("activity: человеку в терминале не напоминает", "цель не указана" not in recorded.err)
+recorded("accounts", **_claude)
+check("activity: проверке аккаунтов цель не нужна", "цель не указана" not in recorded.err)
+_far = os.path.realpath(tempfile.mkdtemp())
+os.chdir(_far)
+_, _r = recorded(*_read, **_claude, CLAUDE_CONFIG_DIR=_chats)
+check("activity: запуск из посторонней папки — чат найден по номеру", (_r["session"], _r["folder"]) == (_id, _project))
+os.rename(_project, _project + "-x")
+_, _r = recorded(*_read, **_claude, CLAUDE_CONFIG_DIR=_chats)
+check("activity: папки чата больше нет — чат не назван", (_r["session"], _r["folder"]) == ("", _far))
+os.rename(_project + "-x", _project)
+_odd = os.path.join(_far, "a.b", "с пробелом_и-чертой")
+os.makedirs(_odd)
+os.makedirs(os.path.join(_far, "a-b", "x"))
+check("activity: папка по имени каталога чатов — с точками, пробелами и кириллицей", tg.coded_folder(tg.chat_code(_odd)) == _odd)
+os.makedirs(os.path.join(_far, "a", "b", "с пробелом_и-чертой"))
+check("activity: подходят две папки — не угадывает", tg.coded_folder(tg.chat_code(_odd)) is None)
+os.chdir(os.path.join(_project, "a", "b"))
 _, _r = recorded(*_read, **_claude, CLAUDE_CONFIG_DIR=_chats + "-нет")
 check("activity: чат не нашёлся — папка запуска, а чат не назван", _r["folder"] == os.path.join(_project, "a", "b") and _r["why"] == _r["session"] == "")
 check("activity: номера с точками, пробелами и невидимыми знаками вырезаны, даты целы", [tg.purpose(x) for x in (

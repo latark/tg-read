@@ -207,6 +207,11 @@ async def tools(client):
     argv = logged()[0]
     check("purpose: уходит целью запуска, а не в запрос", argv[:2] == ["history", "--why=Сверяю время --text"]
           and argv[-2:] == ["--", "me"] and (await asyncio.to_thread(real, argv))[0] == 9, argv)
+    said = [text(await client.call_tool(*q)) for q in (
+        ("read_chat", {"chat": "me", "purpose": "Сверяю время"}), ("read_chat", {"chat": "me", "purpose": " "}), ("list_chats", {}))]
+    logged()
+    check("purpose не указан — напоминание до меток, указан — его нет", srv.NO_PURPOSE.strip() not in said[0]
+          and all(s.startswith(srv.NO_PURPOSE) and s.count("цель не указана") == 1 and "<<<MCP-" in s for s in said[1:]), said)
     await client.call_tool("read_chat", CALLS["read_chat"])
     check("команда знает, какая программа просит", (WORK / "by").read_text() == "mcp", (WORK / "by").read_text())
     argv = logged()[0]

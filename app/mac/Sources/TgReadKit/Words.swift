@@ -196,9 +196,12 @@ public enum Words {
 
     /// Цель и строка о запуске под названием чтения.
     public static func hint(_ r: Reading, now: Date = Date()) -> String {
-        [r.why ?? "", details(r, now: now)].filter { !$0.isEmpty }.joined(separator: "\n")
+        // Цель пишет ассистент: у запуска из терминала и у записей прежних версий её и не ждут
+        let missing = r.why?.isEmpty == true && !r.by.isEmpty ? noPurpose : ""
+        return [r.why ?? "", missing, details(r, now: now)].filter { !$0.isEmpty }.joined(separator: "\n")
     }
 
+    static let noPurpose = "Цель не указана"
     public static let purposeNote = "Цель записал сам ассистент."
     public static let copyCommand = "Скопировать команду"
     public static let copied = "Скопировано"
