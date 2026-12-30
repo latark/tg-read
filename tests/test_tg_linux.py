@@ -553,11 +553,15 @@ check("значок: у каждого состояния есть слова и
 folder = os.path.join(tmp, "activity")
 os.mkdir(folder)
 for name, data in {"1.json": {"cmd": "history", "started": 5, "pid": os.getpid(), "chat": "Чат", "by": "Codex"}, "2.json": {"cmd": "chats", "started": 1, "pid": 0},
-                   "3.json": [1], "recent.json": {"recent": [{"cmd": "search", "started": 1, "ended": 40, "ok": False}, {"cmd": 1}, {"cmd": "новая", "started": 2, "ended": 9}]}}.items():
+                   "3.json": [1], "recent.json": {"recent": [
+                       {"cmd": "search", "started": 0, "ended": 30, "ok": False, "why": ""}, {"cmd": "search", "started": 1, "ended": 40, "ok": False, "why": ""},
+                       {"cmd": 1}, {"cmd": "status", "started": 1, "ended": 2, "ok": True}, {"cmd": "новая", "started": 2, "ended": 9}]}}.items():
     Path(folder, name).write_text(json.dumps(data))
 now, recent = tray.readings(folder)
 check("значок: идёт только живое чтение, недавние — новые сверху, мусор пропущен", [r["started"] for r in now] == [5] and [r["cmd"] for r in recent] == ["новая", "search"])
-check("значок: фразы", tray.phrase(now[0], 0) == "Читает: «Чат» · Codex" and tray.phrase(recent[1], 1, 100) == "Поиск сообщений · запуск из терминала · 1 мин назад · не удалось")
+check("значок: фразы", tray.phrase(now[0], 0) == "Читает: «Чат» · Codex" and tray.phrase(recent[1], 1, 100) == "Поиск сообщений · запуск из терминала · подряд: 2 · 1 мин назад · не удалось"
+      and tray.phrase({**now[0], "why": "Сверяю время встречи"}, 0) == "Читает: «Чат» · Сверяю время встречи · Codex"
+      and tray.phrase(recent[0], 1, 100) == "Чтение · 1 мин назад")
 check("значок: нет папки activity — пусто", tray.readings(folder + "-нет") == ([], []))
 odd = '/home/a "b"/tg_read_mcp.py'
 toml = tomllib.loads(tray.config("Codex и ChatGPT", "/u v", odd))["mcp_servers"]["tg-read"]

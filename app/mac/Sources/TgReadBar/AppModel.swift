@@ -18,6 +18,9 @@ final class AppModel {
     var viewed: AccessMode?
     var accessNotice: String?
     var accountNotice: String?
+    /// Чтение с открытыми подробностями и то, чью команду скопировали.
+    var opened: Reading.ID?
+    var copied: Reading.ID?
     var models: [Model]?
     var modelsFailed = false
     var connecting: Model.ID?
@@ -91,6 +94,17 @@ final class AppModel {
         if s != snapshot { snapshot = s }
         if a != activity { activity = a }
         if u != updateReady { updateReady = u }
+    }
+
+    func toggleDetails(_ r: Reading) {
+        opened = opened == r.id ? nil : r.id
+        copied = nil
+    }
+
+    func copy(_ r: Reading) {
+        guard let command = r.resume else { return }
+        NSPasteboard.general.clearContents()
+        if NSPasteboard.general.setString(command, forType: .string) { copied = r.id }
     }
 
     /// Запуск службы. Ключ при этом читает она, окон не бывает.

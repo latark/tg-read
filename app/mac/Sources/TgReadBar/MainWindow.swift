@@ -144,7 +144,7 @@ struct MainWindow: View {
     private var now: some View {
         Section("Сейчас") {
             ForEach(model.activity.now) { r in
-                Row(symbol: "text.bubble.fill", color: .accentColor, title: Words.doing(r), hint: Words.details(r))
+                Row(symbol: "text.bubble.fill", color: .accentColor, title: Words.doing(r), hint: Words.hint(r))
             }
         }
     }
@@ -155,9 +155,9 @@ struct MainWindow: View {
                 Text("Здесь появятся чтения: что, когда и какой ассистент.").foregroundStyle(.secondary)
             }
             ForEach(model.activity.recent.prefix(8)) { r in
-                Row(
-                    symbol: r.ok == false ? "exclamationmark.circle" : "clock", color: .secondary,
-                    title: Words.done(r), hint: Words.details(r))
+                ReadingRow(
+                    reading: r, accounts: model.snapshot.status?.accounts ?? [], open: model.opened == r.id,
+                    copied: model.copied == r.id, toggle: { model.toggleDetails(r) }, copy: { model.copy(r) })
             }
         }
     }
@@ -301,6 +301,48 @@ struct ModelRow: View {
         case .conflict: EmptyView()
         case .missing: Text("не установлен").foregroundStyle(.secondary)
         }
+    }
+}
+
+/// Законченное чтение; нажатие открывает подробности.
+struct ReadingRow: View {
+    let reading: Reading
+    let accounts: [ServiceStatus.Account]
+    let open: Bool
+    let copied: Bool
+    let toggle: () -> Void
+    let copy: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Button(action: toggle) {
+                Row(
+                    symbol: reading.ok == false ? "exclamationmark.circle" : "clock", color: .secondary,
+                    title: Words.done(reading), hint: Words.hint(reading)
+                ) {
+                    Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
+                        .rotationEffect(.degrees(open ? 90 : 0)).accessibilityHidden(true)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(open ? "Подробности открыты" : "Подробности скрыты")
+            if open { details.padding(.leading, 34) }
+        }
+    }
+
+    private var details: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(Words.facts(reading, accounts: accounts), id: \.0) { name, value in
+                LabeledContent(name) { Text(value).textSelection(.enabled).multilineTextAlignment(.trailing) }
+            }
+            if reading.why?.isEmpty == false { Note(Words.purposeNote) }
+            if reading.resume != nil {
+                Button(copied ? Words.copied : Words.copyCommand, action: copy)
+                if copied { Note(Words.copiedNote) }
+            }
+        }
+        .font(.callout)
     }
 }
 

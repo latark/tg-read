@@ -182,14 +182,56 @@ public enum Words {
     }
 
     public static func details(_ r: Reading, now: Date = Date()) -> String {
-        var parts = [r.by.isEmpty ? "запуск из терминала" : r.by]
+        // Прежние версии tg-read не узнавали ассистента: без имени программы там неизвестно, кто запускал
+        var parts = !r.by.isEmpty ? [r.by] : r.why == nil ? [] : ["запуск из терминала"]
         if let ended = r.ended {
+            if r.times > 1 { parts.append("подряд: \(r.times)") }
             parts.append(ago(ended, now: now))
             if r.ok == false { parts.append("не удалось") }
         } else {
             parts.append("идёт \(age(r.started, now: now))")
         }
         return parts.joined(separator: " · ")
+    }
+
+    /// Цель и строка о запуске под названием чтения.
+    public static func hint(_ r: Reading, now: Date = Date()) -> String {
+        [r.why ?? "", details(r, now: now)].filter { !$0.isEmpty }.joined(separator: "\n")
+    }
+
+    public static let purposeNote = "Цель записал сам ассистент."
+    public static let copyCommand = "Скопировать команду"
+    public static let copied = "Скопировано"
+    public static let copiedNote = "Вставьте её в Терминал: откроется чат, из которого запускали чтение."
+
+    /// Подробности чтения: подпись и значение.
+    public static func facts(
+        _ r: Reading, accounts: [ServiceStatus.Account], home: String = NSHomeDirectory(), zone: TimeZone = .current
+    ) -> [(String, String)] {
+        var out: [(String, String)] = []
+        if !r.account.isEmpty {
+            let title = accounts.first { $0.name == r.account }.map(accountTitle) ?? r.account
+            out.append(("Аккаунт", title == r.account ? title : "\(title) · \(r.account)"))
+        }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "ru_RU")
+        f.timeZone = zone
+        f.dateFormat = "d MMMM, HH:mm:ss"
+        let began = f.string(from: Date(timeIntervalSince1970: r.started))
+        out.append((r.times > 1 ? "Последнее начато" : "Начато", began))
+        if let ended = r.ended { out.append(("Длилось", length(ended - r.started))) }
+        if !r.folder.isEmpty {
+            let inHome = r.folder == home || r.folder.hasPrefix(home + "/")
+            out.append(("Папка", inHome ? "~" + r.folder.dropFirst(home.count) : r.folder))
+        }
+        return out
+    }
+
+    static func length(_ seconds: Double) -> String {
+        let s = Int(min(max(0, seconds), 1e11))
+        if s < 1 { return "меньше секунды" }
+        if s < 60 { return "\(s) с" }
+        return s < 3600 ? "\(s / 60) мин \(s % 60) с" : "\(s / 3600) ч \(s % 3600 / 60) мин"
     }
 
     public static func ago(_ t: Double, now: Date = Date()) -> String {

@@ -161,8 +161,22 @@ def readings(folder=None):
             if good(r) and alive(r.get("pid")):
                 now.append(r)
     recent = read_json(os.path.join(folder, "recent.json")).get("recent")
-    recent = [r for r in recent if good(r)] if isinstance(recent, list) else []
-    return sorted(now, key=lambda r: r["started"]), recent[::-1]
+    recent = [r for r in recent if good(r) and not (r["cmd"] in ("status", "accounts") and r.get("ok") is True)] if isinstance(recent, list) else []
+    return sorted(now, key=lambda r: r["started"]), folded(recent[::-1])
+
+
+SAME = ("cmd", "chat", "by", "session", "folder", "why", "account", "ok")
+
+
+def folded(recent):
+    """Одинаковые чтения подряд — одной строкой: остаётся последнее, times — сколько их было."""
+    out = []
+    for r in recent:
+        if out and all(out[-1].get(k) == r.get(k) for k in SAME):
+            out[-1]["times"] += 1
+        else:
+            out.append({**r, "times": 1})
+    return out
 
 
 # --- Слова -------------------------------------------------------------------------------------------------------------------------
@@ -189,7 +203,11 @@ def title(state, extra, _mode=None):
 def phrase(r, done, now=None):
     what = ACTIONS.get(r["cmd"], ("Читает", "Чтение"))[done]
     chat, by = r.get("chat"), r.get("by")
-    parts = [f"{what}: «{chat}»" if chat else what, str(by) if by else "запуск из терминала"]
+    parts = [f"{what}: «{chat}»" if chat else what, *([str(r["why"])] if r.get("why") else [])]
+    if by or "why" in r:  # в записях прежних версий программы может не быть: кто запускал, неизвестно
+        parts.append(str(by) if by else "запуск из терминала")
+    if done and r.get("times", 1) > 1:
+        parts.append(f"подряд: {r['times']}")
     if done:
         ended = r.get("ended", 0)
         old = age(ended, now)

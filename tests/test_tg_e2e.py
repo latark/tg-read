@@ -597,6 +597,60 @@ code, _, _ = run("history", "нет такого чата", "-o", tmp_out())
 recent = json.loads(Path(folder, "recent.json").read_text())["recent"]
 check("activity: неудача помечена, запрос в запись не попал", code != 0 and recent[-1]["ok"] is False
       and "нет такого" not in json.dumps(recent, ensure_ascii=False))
+
+
+def recorded(*argv, **env):
+    """Последняя запись списка после команды, запущенной с таким окружением."""
+    labels = ("TG_READ_CLIENT", "CODEX_THREAD_ID", "CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CONFIG_DIR", "GEMINI_CLI", "AI_AGENT")
+    saved = {k: os.environ.pop(k) for k in labels if k in os.environ}
+    os.environ.update(env)
+    try:
+        done = run(*argv)[0]
+    finally:
+        for k in env:
+            os.environ.pop(k, None)
+        os.environ.update(saved)
+    return done, json.loads(Path(folder, "recent.json").read_text())["recent"][-1]
+
+
+_read = ("history", "Вася", "--days", "3650", "-o", tmp_out())
+_id = "0b1c2d3e-1111-2222-3333-444455556666"
+_project = os.path.realpath(tempfile.mkdtemp())
+_chats = tempfile.mkdtemp()
+os.makedirs(os.path.join(_chats, "projects", re.sub(r"[^0-9A-Za-z]", "-", _project)))
+Path(_chats, "projects", re.sub(r"[^0-9A-Za-z]", "-", _project), _id + ".jsonl").touch()
+os.makedirs(os.path.join(_project, "a", "b"))
+_was = os.getcwd()
+os.chdir(os.path.join(_project, "a", "b"))
+_claude = {"CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": _id, "AI_AGENT": "claude-code_agent"}
+_, _r = recorded(*_read, "--why", "Сверяю время,\nтел. +7 (900) 123-45-67, a.b@mail.ru, код 12345, 30 минут", **_claude, CLAUDE_CONFIG_DIR=_chats)
+check("activity: Claude Code узнан сам, папка — та, где начат чат", (_r["by"], _r["session"], _r["folder"]) == ("Claude Code", _id, _project))
+check("activity: цель — одной строкой, без телефона, почты и кодов", _r["why"] == "Сверяю время, тел. …, …, код …, 30 минут")
+check("activity: аккаунт записан", _r["account"] == "main")
+_, _r = recorded(*_read, **_claude, CLAUDE_CONFIG_DIR=_chats + "-нет")
+check("activity: чат не нашёлся — папка запуска, а чат не назван", _r["folder"] == os.path.join(_project, "a", "b") and _r["why"] == _r["session"] == "")
+check("activity: номера с точками, пробелами и невидимыми знаками вырезаны, даты целы", [tg.purpose(x) for x in (
+    "тел 8.900.123.45.67", "код 123 456", "код 12\u200b34\u200b56", "с 2026-12-30 18:00", "30.12.2026 - 31.12.2026")] == [
+    "тел …", "код …", "код …", "с 2026-12-30 18:00", "30.12.2026 - 31.12.2026"])
+_t = time.monotonic()
+tg.purpose("a" * 1_000_000)
+check("activity: огромная цель команду не задерживает", time.monotonic() - _t < 1)
+_getcwd, os.getcwd = os.getcwd, lambda: "/home/a/\udcff"
+_, _r = recorded(*_read, "--why", "Проба", CODEX_THREAD_ID=_id)
+os.getcwd = _getcwd
+check("activity: папка не в UTF-8 не записана, само чтение — да", (_r["why"], _r["folder"]) == ("Проба", ""))
+_, _r = recorded(*_read, **_claude, CODEX_THREAD_ID=_id)
+check("activity: Codex из Claude Code — это Codex", (_r["by"], _r["session"]) == ("Codex", _id))
+_, _r = recorded(*_read, **{**_claude, "CLAUDE_CODE_SESSION_ID": "$(id); x"})
+check("activity: негодный id чата не записан", (_r["by"], _r["session"]) == ("Claude Code", ""))
+_, _r = recorded(*_read, **_claude, TG_READ_CLIENT="claude-code")
+check("activity: через сервер — без папки и чата", (_r["by"], _r["session"], _r["folder"]) == ("Claude Code", "", ""))
+_, _r = recorded("--why", "ц" * 500, *_read)
+check("activity: без меток ассистента программы нет, длинная цель обрезана", _r["by"] == "" and 0 < len(_r["why"]) <= tg.WHY_MAX)
+os.chdir(_was)
+_before = Path(folder, "recent.json").read_text()
+code, _ = recorded("accounts")
+check("activity: удачная проверка в список не попадает", code == 0 and Path(folder, "recent.json").read_text() == _before)
 _odd = []
 for _bad in ('{"recent": null}', '{"recent": 5}', "[]", "{"):
     Path(folder, "recent.json").write_text(_bad)

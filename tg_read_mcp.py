@@ -20,6 +20,8 @@
 import atexit
 import contextlib
 import contextvars
+import functools
+import inspect
 import json
 import logging
 import os
@@ -72,9 +74,13 @@ RULES = """
 
 Порядок: list_chats находит чат, дальше обращайся к нему по id. Вызывай инструменты по одному. Начинай с короткого
 периода. Если ответ разбит на части, остальные читает read_more. Попросили паузу — не повторяй до названного времени.
+
+В purpose коротко назови задачу пользователя: он увидит её в списке чтений. Без имён, телефонов, цитат и текста сообщений.
 """
 
 _client = contextvars.ContextVar("client", default="MCP")  # как назвала себя программа ассистента
+_purpose = contextvars.ContextVar("purpose", default="")  # зачем ассистент вызвал инструмент — с его слов
+Purpose = Annotated[str | None, Field(description="зачем это нужно, до 100 знаков, для списка чтений у пользователя; без имён, телефонов и цитат")]
 
 
 async def remember_client(ctx, call_next):
@@ -185,6 +191,8 @@ async def run(argv, text=None, changes=False, script=None, seconds=None):
     text — текст сообщения: через stdin, чтобы его не было видно в списке процессов.
     changes — команда что-то меняет: остановленная на полпути могла успеть, и повторять её нельзя."""
     seconds = seconds or RUN_SECONDS
+    if script is None and _purpose.get():
+        argv = [argv[0], f"--why={_purpose.get()}", *argv[1:]]
     texts, too_big = [b"", b""], False
 
     async def read(i, stream):
@@ -701,14 +709,31 @@ def access_mode():
     return found.group(1) if found else "read"
 
 
+def with_purpose(fn):
+    """Тот же инструмент с необязательным purpose: цель уходит в список чтений, а не в сам запрос."""
+    @functools.wraps(fn)
+    async def wrapped(*args, purpose=None, **kwargs):
+        token = _purpose.set((purpose or "").replace("\0", "")[:300])
+        try:
+            return await fn(*args, **kwargs)
+        finally:
+            _purpose.reset(token)
+
+    sig = inspect.signature(fn)
+    extra = inspect.Parameter("purpose", inspect.Parameter.KEYWORD_ONLY, default=None, annotation=Purpose)
+    wrapped.__signature__ = sig.replace(parameters=[*sig.parameters.values(), extra])
+    return wrapped
+
+
 def make_server(mode):
     """Сервер под режим процесса: указания задаются только при создании, поэтому режим узнаём раньше."""
     mcp = MCPServer("tg-read", instructions=(ONLY_READING if mode == "read" else WRITING) + RULES, middleware=[remember_client])
     for fn in READ_TOOLS:
-        mcp.tool(annotations=READ_ONLY, structured_output=False)(fn)
+        # status — проверка, а read_more к Telegram не обращается: цель им не нужна
+        mcp.tool(annotations=READ_ONLY, structured_output=False)(fn if fn in (status, read_more) else with_purpose(fn))
     for fn, (destructive, idempotent) in {"read": {}, "write": WRITE_TOOLS, "full": WRITE_TOOLS | FULL_TOOLS}[mode].items():
         mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=destructive, idempotent_hint=idempotent, open_world_hint=True),
-                 structured_output=False)(fn)
+                 structured_output=False)(with_purpose(fn))
     return mcp
 
 

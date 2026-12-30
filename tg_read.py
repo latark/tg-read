@@ -809,15 +809,70 @@ ACTIVITY_KEEP = 30  # столько последних чтений помни�
 _activity = None  # запись об идущей команде: (путь, данные)
 
 
+WHY_MAX = 120  # знаков цели запуска (--why)
+_PRIVATE = re.compile(
+    r"(?P<date>(?<!\d)(?:\d{4}-\d\d-\d\d|\d\d?\.\d\d\.\d{4})(?!\d))"  # даты остаются
+    r"|[\w.+-]+@[\w-]+(?:\.[\w-]+)+|\+?\d(?:[\s().-]*\d){8,}|\d{5,}|(?<!\d)\d{3}[\s-]\d{3}(?!\d)")  # почта, телефоны, коды и id
+
+
+def variable(name, limit=None):
+    """Переменная окружения одной строкой; недопустимые байты заменены: иначе запись не сохранилась бы."""
+    return one_line(os.environ.get(name, "").encode("utf-8", "replace").decode(), limit)
+
+
+def purpose(text):
+    """Цель запуска со слов ассистента: одна короткая строка без почты, телефонов и длинных чисел."""
+    text = one_line((text or "")[:1000].encode("utf-8", "replace").decode())  # невидимые знаки разбили бы номер на части
+    return one_line(_PRIVATE.sub(lambda m: m["date"] or "…", text), WHY_MAX)
+
+
+def caller():
+    """Кто запустил и из какого чата: (программа, id чата, папка). Программа, id — из переменных, которые ассистенты ставят своим
+    командам; папка — та, из которой чат продолжают."""
+    by = variable("TG_READ_CLIENT", 40)  # его ставит MCP-сервер tg-read; папка запуска тогда — сервера, а не чата
+    if by:
+        return "Claude Code" if by == "claude-code" else by, "", ""
+    chat = folder = ""
+    if os.environ.get("CODEX_THREAD_ID"):  # раньше Claude Code: Codex запускают и из него
+        by, chat = "Codex", variable("CODEX_THREAD_ID")
+    elif os.environ.get("CLAUDECODE"):
+        by, chat = "Claude Code", variable("CLAUDE_CODE_SESSION_ID")
+    else:
+        by = "Gemini CLI" if os.environ.get("GEMINI_CLI") else variable("AI_AGENT", 40)
+    chat = chat if re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z-]{7,63}", chat) else ""
+    with contextlib.suppress(OSError):
+        folder = os.getcwd()
+    if folder != one_line(folder.encode("utf-8", "replace").decode()):  # имя с управляющими знаками или не в UTF-8
+        folder = ""
+    if chat and by == "Claude Code":
+        found = chat_folder(folder, chat) if folder else None
+        folder, chat = found or folder, chat if found else ""  # без своей папки чат не открыть
+    return by, chat, folder
+
+
+def chat_folder(folder, chat):
+    """Папка, где начат чат Claude Code: команда могла уйти в подпапку, а продолжить чат можно только оттуда. Файл чата не
+    открывается — важно лишь, в каталоге какой папки он лежит. None — не нашлась."""
+    chats = os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"), "projects")
+    at = folder
+    while True:
+        if os.path.exists(os.path.join(chats, re.sub(r"[^0-9A-Za-z]", "-", at), chat + ".jsonl")):
+            return at
+        if os.path.dirname(at) == at:
+            return None
+        at = os.path.dirname(at)
+
+
 @contextlib.contextmanager
-def activity(cmd):
+def activity(cmd, why=""):
     """Что tg-read делает сейчас и что делал недавно — для значка в строке меню: папка activity в кэше, <pid>.json у каждой
-    идущей команды и recent.json. Только команда, название чата, кто попросил (TG_READ_CLIENT: имя ассистента, со слов
-    его программы) и время: ни текста, ни запросов поиска, ни номеров. Сбой записи чтению не мешает."""
+    идущей команды и recent.json. Только команда, название чата, аккаунт, время, кто запустил и зачем (со слов ассистента): ни
+    текста, ни запросов поиска, ни номеров, ни задания человека. Сбой записи чтению не мешает."""
     global _activity
     folder = os.path.join(CACHE_DIR, "activity")
-    by = os.environ.get("TG_READ_CLIENT", "").encode("utf-8", "replace").decode()  # недопустимые байты не сохранились бы
-    info = {"pid": os.getpid(), "cmd": cmd, "chat": "", "by": one_line(by, 40), "started": time.time()}
+    by, session_id, cwd = caller()
+    info = {"pid": os.getpid(), "cmd": cmd, "chat": "", "by": by, "why": purpose(why), "session": session_id, "folder": cwd,
+            "account": "", "started": time.time()}
     _activity = (os.path.join(folder, f"{os.getpid()}.json"), info)
     activity_sweep(folder)
     activity_save()
@@ -832,18 +887,23 @@ def activity(cmd):
         path, _activity = _activity[0], None
         with contextlib.suppress(Exception):  # что бы ни лежало в папке, итог команды — её собственный
             os.unlink(path)
-            fd = os.open(os.path.join(folder, "lock"), os.O_RDWR | os.O_CREAT, 0o600)
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX)  # watch заканчивается, не дожидаясь других команд
-                recent = os.path.join(folder, "recent.json")
-                try:
-                    with open(recent, encoding="utf-8") as f:
-                        old = json.load(f)["recent"]
-                except Exception:
-                    old = []
-                write_json(recent, {"recent": [*(old if isinstance(old, list) else []),{**info, "ended": time.time(), "ok": ok}][-ACTIVITY_KEEP:]})
-            finally:
-                os.close(fd)
+            if not (ok and cmd in ("status", "accounts")):  # удачные проверки вытеснили бы из списка чтения
+                activity_done(folder, {**info, "account": _ACTIVE or ACCOUNT or "", "ended": time.time(), "ok": ok})
+
+
+def activity_done(folder, item):
+    fd = os.open(os.path.join(folder, "lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)  # watch заканчивается, не дожидаясь других команд
+        recent = os.path.join(folder, "recent.json")
+        try:
+            with open(recent, encoding="utf-8") as f:
+                old = json.load(f)["recent"]
+        except Exception:
+            old = []
+        write_json(recent, {"recent": [*(old if isinstance(old, list) else []), item][-ACTIVITY_KEEP:]})
+    finally:
+        os.close(fd)
 
 
 def activity_sweep(folder):
@@ -867,7 +927,7 @@ def activity_save():
 
 def activity_chat(title):
     if _activity and _activity[1]["chat"] != title:
-        _activity[1]["chat"] = title
+        _activity[1].update(chat=title, account=_ACTIVE or ACCOUNT or "")
         activity_save()
 
 
@@ -912,7 +972,7 @@ def make_client(extra_allowed=(), once=False):
     return RemoteClient(
         StringSession(), 1, "-", extra_allowed=extra_allowed,  # api_id и api_hash клиенту не нужны и не известны
         device_model="tg-read (только чтение)", system_version="macOS",
-        app_version="1.3.2", lang_code="ru", system_lang_code="ru", receive_updates=False,
+        app_version="1.3.3", lang_code="ru", system_lang_code="ru", receive_updates=False,
         flood_sleep_threshold=0 if once else FLOOD_SLEEP, request_retries=0 if once else 5,
         raise_last_call_error=True,  # после исчерпанных повторов — ошибка Telegram (код в main), а не ValueError
     )
@@ -7419,10 +7479,13 @@ def main():
 
     account_help = "какой аккаунт читать (имя из `accounts`); без флага — основной"
     p = argparse.ArgumentParser(description="Чтение своих чатов Telegram для ассистента; запись — только если человек включил режим write или full.")
+    why_help = "зачем это чтение — коротко, для списка «Недавно» в окне TG-Read; без имён, телефонов и цитат"
     p.add_argument("--account", type=account_name, help=account_help)
+    p.add_argument("--why", metavar="ЦЕЛЬ", help=why_help)
     # И после команды: tg_read.py history Чат --account work. SUPPRESS — иначе подкоманда затёрла бы флаг перед ней
     acc = argparse.ArgumentParser(add_help=False)
     acc.add_argument("--account", type=account_name, default=argparse.SUPPRESS, help=account_help)
+    acc.add_argument("--why", metavar="ЦЕЛЬ", default=argparse.SUPPRESS, help=why_help)
     sub = p.add_subparsers(dest="cmd", required=True)
     _add_parser = sub.add_parser
     sub.add_parser = lambda *a, **k: _add_parser(*a, parents=[acc], **k)
@@ -7778,7 +7841,7 @@ def main():
         # Пишущие команды — так же: ответа человека на окно ждут без блокировки (writing)
         quick = args.cmd in OFFLINE or args.cmd == "access"
         alone = not (quick or args.cmd in ("watch", "group") or args.cmd in WRITE_COMMANDS)
-        with single_run() if alone else contextlib.nullcontext(), contextlib.nullcontext() if quick else activity(args.cmd):
+        with single_run() if alone else contextlib.nullcontext(), contextlib.nullcontext() if quick else activity(args.cmd, args.why):
             asyncio.run(globals()[f"cmd_{args.cmd.replace('-', '_')}"](args))
         if _CHANGES and _ACTIVE:
             print(f"Аккаунт: «{_ACTIVE}».")

@@ -221,6 +221,44 @@ private func status(_ json: String) throws -> ServiceStatus {
     #expect(Words.summary(.offline(since: nil), [r]) == "Нет связи с Telegram")
 }
 
+@Test func readingDetails() throws {
+    let id = "0b1c2d3e-1111-2222-3333-444455556666"
+    let new = { (by: String, folder: String, session: String) in
+        Reading(
+            pid: 1, cmd: "history", by: by, why: "Сверяю время", account: "work", folder: folder, session: session,
+            started: 0, ended: 75, ok: true)
+    }
+    #expect(new("Claude Code", "/Users/a/it's", id).resume == "cd '/Users/a/it'\\''s' && claude -r \(id)")
+    let accent = new("Claude Code", "/a'\u{301}; x", id).resume ?? ""
+    #expect(Array(accent.utf8) == Array("cd '/a'\\''\u{301}; x' && claude -r \(id)".utf8))
+    #expect(new("Codex", "", id).resume == "codex resume \(id)")
+    #expect(new("Claude Code", "", id).resume == nil)
+    #expect(new("Claude Code", "/a", "$(id); x").resume == nil)
+    #expect(new("Claude Code", "/a\nrm", id).resume == nil)
+    #expect(new("Cursor", "/a", id).resume == nil)
+    let r = new("Codex", "/Users/a/p", id)
+    #expect(Words.hint(r, now: Date(timeIntervalSince1970: 200)) == "Сверяю время\nCodex · 2 мин назад")
+    let facts = Words.facts(r, accounts: [], home: "/Users/a", zone: .gmt).map { "\($0): \($1)" }
+    #expect(facts == ["Аккаунт: work", "Начато: 1 января, 00:00:00", "Длилось: 1 мин 15 с", "Папка: ~/p"])
+}
+
+@Test func oldAndRepeated() throws {
+    let old = #"{"pid":1,"cmd":"history","chat":"","by":"","started":1,"ended":2,"ok":true}"#
+    let r = try JSONDecoder().decode(Reading.self, from: Data(old.utf8))
+    #expect(Words.details(r, now: Date(timeIntervalSince1970: 3)) == "только что")
+    let one = { (cmd: String, ok: Bool) in Reading(pid: 1, cmd: cmd, started: 1, ended: 2, ok: ok) }
+    let list = Activity.folded([
+        one("history", true), one("status", true), one("history", true), one("accounts", false), one("history", true),
+    ])
+    #expect(list.map(\.cmd) == ["history", "accounts", "history"])
+    #expect(list.map(\.times) == [2, 1, 1])
+    let late = Reading(pid: 9, cmd: "history", started: 8, ended: 9, ok: true)
+    let early = one("history", true)
+    #expect(Activity.folded([late, early]).map(\.id) == [early.id])
+    let words = Words.details(list[0], now: Date(timeIntervalSince1970: 3))
+    #expect(words == "запуск из терминала · подряд: 2 · только что")
+}
+
 @Test func strangeTime() {
     #expect(Words.age(-1e300).hasSuffix(" дн"))
     #expect(Words.age(1e300) == "меньше минуты")

@@ -201,6 +201,12 @@ async def tools(client):
 
     await asyncio.gather(*(understood(*q) for q in queue))
 
+    check("purpose — у всех, кроме status и read_more", {t.name for t in (await client.list_tools()).tools
+                                                       if "purpose" not in t.input_schema.get("properties", {})} == {"status", "read_more"})
+    await client.call_tool("read_chat", {"chat": "me", "purpose": "Сверяю\0 время --text"})
+    argv = logged()[0]
+    check("purpose: уходит целью запуска, а не в запрос", argv[:2] == ["history", "--why=Сверяю время --text"]
+          and argv[-2:] == ["--", "me"] and (await asyncio.to_thread(real, argv))[0] == 9, argv)
     await client.call_tool("read_chat", CALLS["read_chat"])
     check("команда знает, какая программа просит", (WORK / "by").read_text() == "mcp", (WORK / "by").read_text())
     argv = logged()[0]

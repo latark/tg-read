@@ -17,7 +17,11 @@
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             let t = Date().timeIntervalSince1970
             let recent = [
-                Reading(pid: 1, cmd: "search", by: "Codex", started: t - 400, ended: t - 390, ok: true),
+                Reading(
+                    pid: 1, cmd: "history", chat: "Дача", by: "Claude Code", why: "Собираю договорённости о поездке",
+                    account: "main", folder: NSHomeDirectory() + "/projects/dacha",
+                    session: "00000000-0000-0000-0000-000000000000", started: t - 400, ended: t - 390, ok: true),
+                Reading(pid: 5, cmd: "search", by: "Codex", started: t - 800, ended: t - 790, ok: true),
                 Reading(
                     pid: 2, cmd: "history", chat: "Дача", by: "Claude", started: t - 7300, ended: t - 7200,
                     ok: false),
@@ -79,6 +83,8 @@
                         ? noGemini + [Model(id: .antigravity, state: .missing), Model(id: .kimi, state: .missing)]
                         : models
                     model.updateReady = name == "offline"
+                    model.opened = ["ready", "write"].contains(name) ? recent[0].id : nil
+                    model.copied = name == "write" ? recent[0].id : nil
                     model.viewed = name == "look-write" ? .write : name == "look-full" ? .full : nil
                     model.changing = name == "restarting" || (name == "full" && !dark) ? .full : nil
                     model.accessNotice = name == "write" && !dark ? Words.accessFailed : nil
